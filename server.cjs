@@ -8,22 +8,24 @@ const Bonjour = require('bonjour');
 
 const app = express();
 
-let currentEsp32Ip = '172.20.10.5';
+let currentEsp32Ip = '10.235.91.121';
 let esp32 = null;
 
 function updateEsp32Client(ip) {
-  if (!ip) return;
+  if (!ip || ip === '172.20.10.5') return;
   currentEsp32Ip = ip;
   esp32 = axios.create({
     baseURL: `http://${ip}`,
     timeout: 5000,
     validateStatus: status => status < 500,
+    insecureHTTPParser: true,
+    httpAgent: new http.Agent({ keepAlive: false }),
   });
   console.log(`[PROXY] Active hardware node targeted at: http://${ip}`);
 }
 
 // Target default ESP32 IP on startup
-updateEsp32Client('172.20.10.5');
+updateEsp32Client('10.235.91.121');
 
 let bonjour = null;
 function discoverEsp32() {
@@ -33,9 +35,15 @@ function discoverEsp32() {
   browser.on('up', (service) => {
     if (service.host === 'robocam.local' || service.name.toLowerCase().includes('robocam')) {
       const ipv4 = service.addresses.find(addr => addr.includes('.'));
-      if (ipv4 && ipv4 !== currentEsp32Ip) {
-        console.log(`[DISCOVER] Network node discovered via mDNS at ${ipv4}`);
-        updateEsp32Client(ipv4);
+      if (ipv4 && ipv4 !== currentEsp32Ip && ipv4 !== '172.20.10.5') {
+        axios.get(`http://${ipv4}/ping`, { timeout: 2000, insecureHTTPParser: true })
+          .then(resp => {
+            if (resp.status === 200 && resp.data && (resp.data.ok || resp.data.status === 'connected')) {
+              console.log(`[DISCOVER] Network node verified via mDNS at ${ipv4}`);
+              updateEsp32Client(ipv4);
+            }
+          })
+          .catch(() => {});
       }
     }
   });
@@ -149,7 +157,7 @@ app.all('/api/set-end', (req, res) => forwardToEsp32(req, res, '/set-end'));
 
 app.post('/api/set-esp32-ip', (req, res) => {
   const { ip } = req.body;
-  if (!ip) return res.status(400).json({ ok: false, error: 'Invalid IP address format provided' });
+  if (!ip || ip === '172.20.10.5') return res.status(400).json({ ok: false, error: 'Invalid or outdated IP address format provided' });
   updateEsp32Client(ip);
   res.json({ ok: true, ip });
 });

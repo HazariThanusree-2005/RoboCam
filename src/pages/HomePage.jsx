@@ -63,7 +63,7 @@ const HOME_CARDS = [
   { id: 'recordings', icon: <ShotsIcon />, label: 'Recordings', desc: 'View and manage all recordings created from both AI Control and Manual Control.', page: 'shots', accent: 'from-[#ffb894]/10 to-transparent', border: 'border-[#ffb894]/20', glass: 'glass-peach' },
 ];
 
-const TARGET_IP = '172.20.10.5'; // Pure-WiFi local synchronization anchor node
+const TARGET_IP = '10.235.91.121'; // Pure-WiFi local synchronization anchor node
 
 export default function HomePage() {
   const { page, setPage, updateESP32IP, setCurrentPreset } = useApp();
@@ -174,6 +174,11 @@ export default function HomePage() {
 
   useEffect(() => {
     isComponentMountedRef.current = true;
+    const stored = localStorage.getItem('esp32_ip');
+    if (!stored || stored === '172.20.10.5') {
+      localStorage.setItem('esp32_ip', TARGET_IP);
+      updateESP32IP(TARGET_IP);
+    }
     // Perform instant verification on page boot load context
     checkHardwareLink();
     return () => {

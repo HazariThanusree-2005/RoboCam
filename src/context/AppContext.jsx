@@ -14,7 +14,14 @@ export function AppProvider({ children }) {
   const [page, setPageInternal] = useState('home');
   const [prevPage, setPrevPage] = useState('home');
   const [motion, setMotion] = useState(DEFAULT_MOTION);
-  const [esp32IP, setESP32IP] = useState(() => localStorage.getItem('esp32_ip') || '');
+  const [esp32IP, setESP32IP] = useState(() => {
+    const saved = localStorage.getItem('esp32_ip');
+    if (!saved || saved === '172.20.10.5') {
+      localStorage.setItem('esp32_ip', '10.235.91.121');
+      return '10.235.91.121';
+    }
+    return saved;
+  });
   const [currentPreset, setCurrentPreset] = useState(null);
 
   const setPage = useCallback((newPage) => {
@@ -29,8 +36,9 @@ export function AppProvider({ children }) {
   }, []);
 
   const updateESP32IP = useCallback((ip) => {
-    setESP32IP(ip);
-    localStorage.setItem('esp32_ip', ip);
+    const validIp = (!ip || ip === '172.20.10.5') ? '10.235.91.121' : ip;
+    setESP32IP(validIp);
+    localStorage.setItem('esp32_ip', validIp);
   }, []);
 
   return (

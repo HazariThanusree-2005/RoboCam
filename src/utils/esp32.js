@@ -2,17 +2,24 @@ function getApiBase() {
   return '/api/esp32';
 }
 
+export const DEFAULT_ESP32_IP = '10.235.91.121';
+
 export function setESP32IP(ip) {
-  localStorage.setItem('esp32_ip', ip);
+  const validIp = (!ip || ip === '172.20.10.5') ? DEFAULT_ESP32_IP : ip;
+  localStorage.setItem('esp32_ip', validIp);
   fetch('/api/set-esp32-ip', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ip }),
+    body: JSON.stringify({ ip: validIp }),
   }).catch(() => { });
 }
 
 export function getESP32IP() {
-  return localStorage.getItem('esp32_ip') || '172.20.10.5';
+  const saved = localStorage.getItem('esp32_ip');
+  if (saved && saved !== '172.20.10.5') {
+    return saved;
+  }
+  return DEFAULT_ESP32_IP;
 }
 
 // ===== START MOTION =====
