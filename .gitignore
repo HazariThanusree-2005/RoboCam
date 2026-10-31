@@ -1,18 +1,34 @@
+# Node
 node_modules/
 dist/
-.vercel/
+build/
+.vite/
 
+# Environment files
 .env
 .env.*
+!.env.example
 
-OpenCvRobocam/venv/
-OpenCvRobocam/recordings/
-OpenCvRobocam/*.pt
-OpenCvRobocam/__pycache__/
-
-*.pem
-*.key
+# Python
+venv/
+.venv/
+__pycache__/
 *.pyc
 
+# Generated files
+OpenCvRobocam/recordings/
+*.mp4
+*.wav
+*.pt
+
+# IDE
 .vscode/
 .idea/
+.DS_Store
+
+# Vercel
+.vercel/
+
+# Certificates and secrets
+*.pem
+*.key
