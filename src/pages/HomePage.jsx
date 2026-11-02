@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { Toast, BackButton } from '../components/UI';
+import { pingESP32, discoverESP32 } from '../utils/esp32';
 
 let isInitialLoad = true;
 
@@ -8,13 +9,6 @@ const MotionIcon = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-white/80">
     <circle cx="12" cy="12" r="3" />
     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-  </svg>
-);
-
-const CaptureIcon = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-white/80">
-    <path d="m22 8-6 4 6 4V8Z" />
-    <rect width="14" height="12" x="2" y="6" rx="2" ry="2" />
   </svg>
 );
 
@@ -63,10 +57,8 @@ const HOME_CARDS = [
   { id: 'recordings', icon: <ShotsIcon />, label: 'Recordings', desc: 'View and manage all recordings created from both AI Control and Manual Control.', page: 'shots', accent: 'from-[#ffb894]/10 to-transparent', border: 'border-[#ffb894]/20', glass: 'glass-peach' },
 ];
 
-const TARGET_IP = '10.235.91.121'; // Pure-WiFi local synchronization anchor node
-
 export default function HomePage() {
-  const { page, setPage, updateESP32IP, setCurrentPreset } = useApp();
+  const { page, setPage, updateESP32IP, setEspConnected, setCurrentPreset } = useApp();
 
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -76,7 +68,7 @@ export default function HomePage() {
   const isCurrentlyConnectedRef = useRef(false);
   const isComponentMountedRef = useRef(true);
 
-  // --- Splash animation (unchanged layout metrics) ---
+  // --- Splash animation ---
   useEffect(() => {
     if (isInitialLoad) {
       const timer = setTimeout(() => {
@@ -89,16 +81,13 @@ export default function HomePage() {
     }
   }, []);
 
-  // --- Core Verification Layer Engine ---
-  const checkHardwareLink = async () => {
+  // --- Core Hardware Link Verification ---
+  const checkHardwareLink = useCallback(async (showToastFeedback = true) => {
     if (!isComponentMountedRef.current) return false;
 
-    console.log("PING STARTED via Proxy /api/esp32/ping");
+    setConnecting(true);
 
-    if (isComponentMountedRef.current) {
-      setConnecting(true);
-    }
-
+    // 1. Direct Ping test
     try {
       const res = await fetch('/api/esp32/ping', {
         cache: 'no-store',
@@ -109,30 +98,27 @@ export default function HomePage() {
 
       if (res.ok) {
         const data = await res.json();
-        console.log("PING RESPONSE:", data);
         if (data && (data.ok === true || data.status === 'connected')) {
           isCurrentlyConnectedRef.current = true;
-          // Store the verified ESP32 IP so Motion Setup and other pages can read it
           if (data.ip) updateESP32IP(data.ip);
           setConnected(true);
+          setEspConnected(true);
           setConnecting(false);
-          setToast({ message: '✅ RoboCam Link Synchronized!', type: 'success' });
+          if (showToastFeedback) {
+            setToast({ message: 'CONNECTED: RoboCam hardware link verified!', type: 'success' });
+          }
           return true;
         }
       }
     } catch (err) {
-      // Ignore AbortError — caused by React StrictMode cleanup or component unmount,
-      // not a real ESP32 connection failure. Do NOT show "Connection unverified".
-      if (err.name === 'AbortError' || err instanceof DOMException || (err.message && err.message.toLowerCase().includes('abort'))) {
-        console.log("[Proxy Verification] Ping request cancelled (component cleanup), ignoring.");
+      if (err.name === 'AbortError' || err instanceof DOMException) {
         return false;
       }
-      console.log("[Proxy Verification] Ping check dropped:", err.message);
     }
 
     if (!isComponentMountedRef.current) return false;
 
-    // Fallback attempt to /api/discover
+    // 2. Fallback to /api/discover (subnet discovery)
     try {
       const res = await fetch('/api/discover', {
         cache: 'no-store',
@@ -143,52 +129,116 @@ export default function HomePage() {
 
       if (res.ok) {
         const data = await res.json();
-        console.log("DISCOVER RESPONSE:", data);
         if (data && data.ok) {
           isCurrentlyConnectedRef.current = true;
           setConnected(true);
+          setEspConnected(true);
           setConnecting(false);
           if (data.esp32 && data.esp32 !== 'searching...') {
             updateESP32IP(data.esp32);
           }
-          setToast({ message: '✅ RoboCam Link Synchronized!', type: 'success' });
+          if (showToastFeedback) {
+            setToast({ message: 'CONNECTED: RoboCam hardware link synchronized!', type: 'success' });
+          }
           return true;
         }
       }
     } catch (err) {
-      // Ignore AbortError — component cleanup, not an ESP32 failure.
-      if (err.name === 'AbortError' || err instanceof DOMException || (err.message && err.message.toLowerCase().includes('abort'))) {
-        console.log("[Proxy Verification] Discover request cancelled (component cleanup), ignoring.");
+      if (err.name === 'AbortError' || err instanceof DOMException) {
         return false;
       }
-      console.log("[Proxy Verification] Discover check dropped:", err.message);
     }
 
     if (isComponentMountedRef.current) {
       setConnecting(false);
       setConnected(false);
-      setToast({ message: '⚠️ Connection unverified. Check network link.', type: 'error' });
+      setEspConnected(false);
+      isCurrentlyConnectedRef.current = false;
+      if (showToastFeedback) {
+        setToast({ message: 'DISCONNECTED: RoboCam unreachable. Check Wi-Fi link.', type: 'error' });
+      }
     }
     return false;
-  };
+  }, [updateESP32IP, setEspConnected]);
 
+  // Connection monitoring & network change detection
   useEffect(() => {
     isComponentMountedRef.current = true;
-    const stored = localStorage.getItem('esp32_ip');
-    if (!stored || stored === '172.20.10.5') {
-      localStorage.setItem('esp32_ip', TARGET_IP);
-      updateESP32IP(TARGET_IP);
-    }
-    // Perform instant verification on page boot load context
-    checkHardwareLink();
+
+    // Perform instant verification on startup
+    checkHardwareLink(false);
+
+    let inFlight = false;
+    const interval = setInterval(async () => {
+      if (inFlight || !isComponentMountedRef.current || document.hidden) return;
+      inFlight = true;
+      try {
+        const pingResult = await pingESP32();
+        if (!isComponentMountedRef.current) return;
+        if (pingResult && (pingResult.ok === true || pingResult.status === 'connected')) {
+          if (!isCurrentlyConnectedRef.current) {
+            isCurrentlyConnectedRef.current = true;
+            setConnected(true);
+            setEspConnected(true);
+            if (pingResult.ip) updateESP32IP(pingResult.ip);
+          }
+        } else {
+          if (isCurrentlyConnectedRef.current) {
+            isCurrentlyConnectedRef.current = false;
+            setConnected(false);
+            setEspConnected(false);
+          }
+        }
+      } catch {
+        if (isComponentMountedRef.current && isCurrentlyConnectedRef.current) {
+          isCurrentlyConnectedRef.current = false;
+          setConnected(false);
+          setEspConnected(false);
+        }
+      } finally {
+        inFlight = false;
+      }
+    }, 10000);
+
+    const handleOnline = () => {
+      checkHardwareLink(false);
+    };
+
+    const handleOffline = () => {
+      setConnected(false);
+      setEspConnected(false);
+      isCurrentlyConnectedRef.current = false;
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        checkHardwareLink(false);
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       isComponentMountedRef.current = false;
+      clearInterval(interval);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, []); // Empty deps: run once on mount only, avoid StrictMode double-trigger with stale ref
+  }, [checkHardwareLink, setEspConnected, updateESP32IP]);
 
-  const handleManualActionClick = () => {
-    if (connected || isCurrentlyConnectedRef.current) return;
-    checkHardwareLink();
+  // Card click with local connectivity verification guard
+  const handleCardClick = (card) => {
+    if ((card.page === 'ai-control' || card.page === 'motion') && !connected) {
+      setToast({ message: '⚠️ Hardware controls locked: Connect ESP32 to local Wi-Fi first', type: 'error' });
+      return;
+    }
+    if (card.page === 'motion') {
+      setCurrentPreset(null);
+    }
+    setPage(card.page);
   };
 
   const isCentered = introStage === 'center';
@@ -211,12 +261,12 @@ export default function HomePage() {
                   <p className="robocam-subtitle-branding text-[11px] ml-2 mt-1 whitespace-nowrap">Powered by RoboWorkZ</p>
                 )}
               </div>
-
             </div>
 
             <div className={`pointer-events-auto transition-all duration-[1400ms] ${isCentered ? 'opacity-0 max-w-0' : 'opacity-100'}`}>
+              {/* Hardware Link Status Button */}
               <button
-                onClick={handleManualActionClick}
+                onClick={() => checkHardwareLink(true)}
                 disabled={connecting}
                 className={`inline-flex items-center gap-2.5 px-4 py-2 rounded-full border backdrop-blur-md active:scale-[0.98] transition-all duration-300 ${connected
                   ? 'bg-green-500/10 border-green-500/40 shadow-[inset_0_0_12px_rgba(34,197,94,0.2),0_0_20px_rgba(34,197,94,0.25)] hover:bg-green-500/20'
@@ -262,12 +312,7 @@ export default function HomePage() {
         {(page === 'manual-control' ? MANUAL_CARDS : HOME_CARDS).map((card, i) => (
           <button
             key={card.id}
-            onClick={() => {
-              if (card.page === 'motion') {
-                setCurrentPreset(null);
-              }
-              setPage(card.page);
-            }}
+            onClick={() => handleCardClick(card)}
             className={`relative overflow-hidden ${card.glass} rounded-3xl p-5 border ${card.border} card-hover text-left animate-slide-up`}
             style={{ animationDelay: `${i * 60}ms` }}
           >
@@ -284,25 +329,6 @@ export default function HomePage() {
           </button>
         ))}
       </div>
-
-      {/* Offline banner */}
-      {!connected && !connecting && (
-        <div className="fixed bottom-6 left-4 right-4 glass rounded-2xl p-4 border border-white/20 backdrop-blur-md text-center animate-fade-in-up z-20">
-          <p className="text-white/70 text-sm font-medium">
-            ⚠️ RoboCam Link Unverified – click Sync Link to update connection state.
-          </p>
-        </div>
-      )}
-
-      {/* Checking/Scanning Banner */}
-      {!connected && connecting && (
-        <div className="fixed bottom-6 left-4 right-4 glass rounded-2xl p-4 border border-blue-500/30 backdrop-blur-md text-center animate-fade-in-up z-20">
-          <p className="text-blue-300 text-sm font-medium leading-relaxed">
-            ⏳ Verification in progress...<br />
-            <span className="text-xs text-white/60">Pinging RoboCam proxy node: /api/discover</span>
-          </p>
-        </div>
-      )}
 
       {toast && <Toast message={toast.message} type={toast.type} onDismiss={() => setToast(null)} />}
     </div>

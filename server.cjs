@@ -2,30 +2,33 @@ const express = require('express');
 const https = require('https');
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const cors = require('cors');
 const axios = require('axios');
 const Bonjour = require('bonjour');
 
 const app = express();
 
-let currentEsp32Ip = '10.235.91.121';
+let currentEsp32Ip = null;
 let esp32 = null;
 
+function isValidIPv4(ip) {
+  return typeof ip === 'string' && /^(\d{1,3}\.){3}\d{1,3}$/.test(ip.trim());
+}
+
 function updateEsp32Client(ip) {
-  if (!ip || ip === '172.20.10.5') return;
-  currentEsp32Ip = ip;
+  if (!isValidIPv4(ip)) return false;
+  currentEsp32Ip = ip.trim();
   esp32 = axios.create({
-    baseURL: `http://${ip}`,
+    baseURL: `http://${currentEsp32Ip}`,
     timeout: 5000,
     validateStatus: status => status < 500,
     insecureHTTPParser: true,
     httpAgent: new http.Agent({ keepAlive: false }),
   });
-  console.log(`[PROXY] Active hardware node targeted at: http://${ip}`);
+  console.log(`[PROXY] Active hardware node targeted at: http://${currentEsp32Ip}`);
+  return true;
 }
-
-// Target default ESP32 IP on startup
-updateEsp32Client('10.235.91.121');
 
 let bonjour = null;
 function discoverEsp32() {
@@ -34,8 +37,8 @@ function discoverEsp32() {
   const browser = bonjour.find({ type: 'http', protocol: 'tcp' });
   browser.on('up', (service) => {
     if (service.host === 'robocam.local' || service.name.toLowerCase().includes('robocam')) {
-      const ipv4 = service.addresses.find(addr => addr.includes('.'));
-      if (ipv4 && ipv4 !== currentEsp32Ip && ipv4 !== '172.20.10.5') {
+      const ipv4 = service.addresses.find(addr => isValidIPv4(addr));
+      if (ipv4 && ipv4 !== currentEsp32Ip) {
         axios.get(`http://${ipv4}/ping`, { timeout: 2000, insecureHTTPParser: true })
           .then(resp => {
             if (resp.status === 200 && resp.data && (resp.data.ok || resp.data.status === 'connected')) {
@@ -58,8 +61,70 @@ function discoverEsp32() {
 discoverEsp32();
 setInterval(discoverEsp32, 30000);
 
+// Subnet scanner helper to locate dynamic ESP32 on DHCP
+async function scanLocalSubnetForEsp32() {
+  const interfaces = os.networkInterfaces();
+  const candidateSubnets = [];
+
+  for (const name of Object.keys(interfaces)) {
+    for (const net of interfaces[name]) {
+      if (net.family === 'IPv4' && !net.internal && net.address) {
+        const parts = net.address.split('.');
+        if (parts.length === 4) {
+          const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
+          if (!candidateSubnets.includes(prefix)) {
+            candidateSubnets.push(prefix);
+          }
+        }
+      }
+    }
+  }
+
+  // Also check standard ESP32 AP address 192.168.4.1
+  try {
+    const apResp = await axios.get('http://192.168.4.1/ping', { timeout: 800, insecureHTTPParser: true });
+    if (apResp.status === 200 && apResp.data && (apResp.data.ok || apResp.data.status === 'connected')) {
+      updateEsp32Client('192.168.4.1');
+      return { ip: '192.168.4.1', data: apResp.data };
+    }
+  } catch {}
+
+  for (const prefix of candidateSubnets) {
+    const ips = [];
+    for (let i = 1; i <= 254; i++) {
+      ips.push(`${prefix}.${i}`);
+    }
+
+    const chunkSize = 30;
+    for (let c = 0; c < ips.length; c += chunkSize) {
+      const chunk = ips.slice(c, c + chunkSize);
+      const promises = chunk.map(targetIp => {
+        return axios.get(`http://${targetIp}/ping`, { timeout: 600, insecureHTTPParser: true })
+          .then(resp => {
+            if (resp.status === 200 && resp.data && (resp.data.ok === true || resp.data.status === 'connected')) {
+              return { ip: targetIp, data: resp.data };
+            }
+            return null;
+          })
+          .catch(() => null);
+      });
+
+      const results = await Promise.all(promises);
+      const found = results.find(r => r !== null);
+      if (found) {
+        console.log(`[DISCOVER] ESP32 found via subnet probe at: ${found.ip}`);
+        updateEsp32Client(found.ip);
+        return found;
+      }
+    }
+  }
+
+  return null;
+}
+
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -124,22 +189,85 @@ const forwardToEsp32 = async (req, res, targetPath) => {
 };
 
 app.get('/api/discover', async (req, res) => {
-  if (!esp32) {
-    return res.status(503).json({ ok: false, error: 'Hardware node scanning in progress' });
-  }
-  try {
-    const response = await esp32.get('/ping', { timeout: 3000 });
-    if (response.status === 200 && response.data) {
-      return res.json({ ok: true, esp32: currentEsp32Ip, data: response.data });
+  // 1. Try currently configured IP if available
+  if (esp32) {
+    try {
+      const response = await esp32.get('/ping', { timeout: 2500 });
+      if (response.status === 200 && response.data) {
+        return res.json({ ok: true, esp32: currentEsp32Ip, data: response.data });
+      }
+    } catch (err) {
+      console.log(`[DISCOVER] Ping to targeted IP (${currentEsp32Ip}) failed: ${err.message}`);
     }
-    return res.status(502).json({ ok: false, error: 'ESP32 ping returned non-200 status' });
+  }
+
+  // 2. Perform subnet scanning
+  try {
+    const discovered = await scanLocalSubnetForEsp32();
+    if (discovered) {
+      return res.json({ ok: true, esp32: discovered.ip, data: discovered.data });
+    }
+  } catch (scanErr) {
+    console.error('[DISCOVER] Subnet scan error:', scanErr.message);
+  }
+
+  return res.status(503).json({ ok: false, error: 'ESP32 node unreachable on local network' });
+});
+
+// Wi-Fi Scan endpoint forwarding to ESP32 GET /scan
+app.get(['/api/wifi-scan', '/api/wifi-list', '/api/scan'], async (req, res) => {
+  const targetIp = req.query.ip || currentEsp32Ip || '192.168.4.1';
+  try {
+    const response = await axios.get(`http://${targetIp}/scan`, {
+      timeout: 8000,
+      insecureHTTPParser: true,
+    });
+    return res.status(response.status).json(response.data);
   } catch (err) {
-    return res.status(503).json({ ok: false, error: 'ESP32 node unreachable', details: err.message });
+    return res.status(502).json({
+      ok: false,
+      error: 'Failed to scan networks from ESP32',
+      details: err.message,
+    });
   }
 });
 
-app.get('/api/wifi-list', (req, res) => forwardToEsp32(req, res, '/scan-wifi'));
-app.post('/api/wifi-connect', (req, res) => forwardToEsp32(req, res, '/connect-wifi'));
+// Wi-Fi Provisioning endpoint forwarding credentials to ESP32 POST /connect
+app.post(['/api/wifi-provision', '/api/wifi-connect', '/api/connect'], async (req, res) => {
+  const ssid = req.body.ssid;
+  const password = req.body.password;
+  const targetIp = req.body.esp32_ip || currentEsp32Ip || '192.168.4.1';
+
+  if (!ssid || typeof password === 'undefined') {
+    return res.status(400).json({ ok: false, error: 'Missing configuration fields (SSID and password required)' });
+  }
+
+  // Never log password!
+  console.log(`[PROVISION] Sending Wi-Fi credentials to ESP32 at ${targetIp} for SSID: "${ssid}"`);
+
+  try {
+    const formBody = new URLSearchParams();
+    formBody.append('ssid', ssid.trim());
+    formBody.append('password', password);
+
+    const targetUrl = `http://${targetIp}/connect`;
+    const response = await axios.post(targetUrl, formBody.toString(), {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      timeout: 10000,
+      insecureHTTPParser: true,
+    });
+
+    console.log(`[PROVISION] ESP32 acknowledged credentials write transaction`);
+    return res.status(response.status).json(response.data);
+  } catch (err) {
+    console.error(`[PROVISION] Error forwarding credentials to ${targetIp}:`, err.message);
+    return res.status(502).json({
+      ok: false,
+      error: 'Failed to send credentials to ESP32',
+      details: err.message,
+    });
+  }
+});
 
 // Generic catch-all proxy for /api/esp32
 app.use('/api/esp32', (req, res) => forwardToEsp32(req, res));
@@ -154,12 +282,18 @@ app.all('/api/stop', (req, res) => forwardToEsp32(req, res, '/stop'));
 app.all('/api/reset', (req, res) => forwardToEsp32(req, res, '/reset'));
 app.all('/api/set-start', (req, res) => forwardToEsp32(req, res, '/set-start'));
 app.all('/api/set-end', (req, res) => forwardToEsp32(req, res, '/set-end'));
+app.all('/api/setspeed', (req, res) => forwardToEsp32(req, res, '/setspeed'));
 
-app.post('/api/set-esp32-ip', (req, res) => {
+app.post('/api/set-esp32-ip', async (req, res) => {
   const { ip } = req.body;
-  if (!ip || ip === '172.20.10.5') return res.status(400).json({ ok: false, error: 'Invalid or outdated IP address format provided' });
+  if (!isValidIPv4(ip)) return res.status(400).json({ ok: false, error: 'Invalid IPv4 address format provided' });
   updateEsp32Client(ip);
-  res.json({ ok: true, ip });
+  try {
+    const pingRes = await esp32.get('/ping', { timeout: 2000 });
+    return res.json({ ok: true, ip, verified: pingRes.status === 200, data: pingRes.data });
+  } catch {
+    return res.json({ ok: true, ip, verified: false });
+  }
 });
 
 // ==========================================

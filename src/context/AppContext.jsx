@@ -15,13 +15,9 @@ export function AppProvider({ children }) {
   const [prevPage, setPrevPage] = useState('home');
   const [motion, setMotion] = useState(DEFAULT_MOTION);
   const [esp32IP, setESP32IP] = useState(() => {
-    const saved = localStorage.getItem('esp32_ip');
-    if (!saved || saved === '172.20.10.5') {
-      localStorage.setItem('esp32_ip', '10.235.91.121');
-      return '10.235.91.121';
-    }
-    return saved;
+    return localStorage.getItem('esp32_ip') || '';
   });
+  const [espConnected, setEspConnected] = useState(false);
   const [currentPreset, setCurrentPreset] = useState(null);
 
   const setPage = useCallback((newPage) => {
@@ -36,13 +32,31 @@ export function AppProvider({ children }) {
   }, []);
 
   const updateESP32IP = useCallback((ip) => {
-    const validIp = (!ip || ip === '172.20.10.5') ? '10.235.91.121' : ip;
-    setESP32IP(validIp);
-    localStorage.setItem('esp32_ip', validIp);
+    if (!ip) return;
+    const cleanIp = ip.trim();
+    setESP32IP(cleanIp);
+    localStorage.setItem('esp32_ip', cleanIp);
+    fetch('/api/set-esp32-ip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip: cleanIp }),
+    }).catch(() => {});
   }, []);
 
   return (
-    <AppContext.Provider value={{ page, setPage, prevPage, motion, updateMotion, esp32IP, updateESP32IP, currentPreset, setCurrentPreset }}>
+    <AppContext.Provider value={{
+      page,
+      setPage,
+      prevPage,
+      motion,
+      updateMotion,
+      esp32IP,
+      updateESP32IP,
+      espConnected,
+      setEspConnected,
+      currentPreset,
+      setCurrentPreset
+    }}>
       {children}
     </AppContext.Provider>
   );
