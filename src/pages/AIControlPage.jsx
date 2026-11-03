@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { BackButton, PageHeader, Card, Spinner, Toast } from '../components/UI';
+import { getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP } from '../utils/esp32';
 
 const AiOutlineIcon = (
   <svg
@@ -281,16 +282,18 @@ export default function AiControlPage() {
           if (command) {
             const label = command.toUpperCase();
             console.log(`Sending Servo Command: ${label}`);
-            fetch(`/api/esp32/${command}`, { method: 'POST' })
+            const rawIp = esp32IP || getESP32IP();
+            const targetIp = (rawIp && !isStaleIp(rawIp)) ? formatIp(rawIp) : DEFAULT_ESP32_IP;
+            fetch(`http://${targetIp}/${command}`, { method: 'GET', cache: 'no-store' })
               .then(res => {
                 if (res.ok) {
-                  console.log('Servo command executed successfully via proxy.');
+                  console.log('Servo command executed successfully.');
                 } else {
-                  console.error('Failed to communicate with ESP32 Servo via proxy.');
+                  console.error('Failed to communicate with ESP32 Servo.');
                 }
               })
               .catch(() => {
-                console.error('Failed to communicate with ESP32 Servo via proxy.');
+                console.error('Failed to communicate with ESP32 Servo.');
               });
           }
         }

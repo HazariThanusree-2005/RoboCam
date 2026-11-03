@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { Toast, BackButton } from '../components/UI';
-import { pingESP32, discoverESP32 } from '../utils/esp32';
+import { pingESP32, getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP } from '../utils/esp32';
 
 let isInitialLoad = true;
 
@@ -58,7 +58,7 @@ const HOME_CARDS = [
 ];
 
 export default function HomePage() {
-  const { page, setPage, updateESP32IP, setEspConnected, setCurrentPreset } = useApp();
+  const { page, setPage, updateESP32IP, esp32IP, setEspConnected, setCurrentPreset } = useApp();
 
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -81,72 +81,46 @@ export default function HomePage() {
     }
   }, []);
 
-  // --- Core Hardware Link Verification ---
+  // --- Purge stale IP on mount if found in storage ---
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('esp32_ip');
+      if (saved && isStaleIp(saved)) {
+        updateESP32IP(DEFAULT_ESP32_IP);
+      }
+    } catch { }
+  }, [updateESP32IP]);
+
+  // --- Core Hardware Link Verification (Direct Browser to ESP32) ---
   const checkHardwareLink = useCallback(async (showToastFeedback = true) => {
     if (!isComponentMountedRef.current) return false;
 
+    const rawIp = esp32IP || getESP32IP();
+    const targetIp = (rawIp && !isStaleIp(rawIp)) ? formatIp(rawIp) : DEFAULT_ESP32_IP;
+
     setConnecting(true);
 
-    // 1. Direct Ping test
     try {
-      const res = await fetch('/api/esp32/ping', {
-        cache: 'no-store',
-        headers: { 'Accept': 'application/json' }
-      });
-
+      const data = await pingESP32(targetIp);
       if (!isComponentMountedRef.current) return false;
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data && (data.ok === true || data.status === 'connected')) {
-          isCurrentlyConnectedRef.current = true;
-          if (data.ip) updateESP32IP(data.ip);
-          setConnected(true);
-          setEspConnected(true);
-          setConnecting(false);
-          if (showToastFeedback) {
-            setToast({ message: 'CONNECTED: RoboCam hardware link verified!', type: 'success' });
-          }
-          return true;
+      // Verify response status and structure: ok === true and status === "connected"
+      if (data && data.ok === true && data.status === 'connected') {
+        isCurrentlyConnectedRef.current = true;
+        const assignedIp = data.ip ? formatIp(data.ip) : targetIp;
+        if (assignedIp !== esp32IP && !isStaleIp(assignedIp)) {
+          updateESP32IP(assignedIp);
         }
-      }
-    } catch (err) {
-      if (err.name === 'AbortError' || err instanceof DOMException) {
-        return false;
-      }
-    }
-
-    if (!isComponentMountedRef.current) return false;
-
-    // 2. Fallback to /api/discover (subnet discovery)
-    try {
-      const res = await fetch('/api/discover', {
-        cache: 'no-store',
-        headers: { 'Accept': 'application/json' }
-      });
-
-      if (!isComponentMountedRef.current) return false;
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.ok) {
-          isCurrentlyConnectedRef.current = true;
-          setConnected(true);
-          setEspConnected(true);
-          setConnecting(false);
-          if (data.esp32 && data.esp32 !== 'searching...') {
-            updateESP32IP(data.esp32);
-          }
-          if (showToastFeedback) {
-            setToast({ message: 'CONNECTED: RoboCam hardware link synchronized!', type: 'success' });
-          }
-          return true;
+        setConnected(true);
+        setEspConnected(true);
+        setConnecting(false);
+        if (showToastFeedback) {
+          setToast({ message: 'CONNECTED: RoboCam hardware link verified!', type: 'success' });
         }
+        return true;
       }
-    } catch (err) {
-      if (err.name === 'AbortError' || err instanceof DOMException) {
-        return false;
-      }
+    } catch {
+      // Handled below on failure
     }
 
     if (isComponentMountedRef.current) {
@@ -159,7 +133,7 @@ export default function HomePage() {
       }
     }
     return false;
-  }, [updateESP32IP, setEspConnected]);
+  }, [esp32IP, updateESP32IP, setEspConnected]);
 
   // Connection monitoring & network change detection
   useEffect(() => {
@@ -173,14 +147,20 @@ export default function HomePage() {
       if (inFlight || !isComponentMountedRef.current || document.hidden) return;
       inFlight = true;
       try {
-        const pingResult = await pingESP32();
+        const rawIp = esp32IP || getESP32IP();
+        const targetIp = (rawIp && !isStaleIp(rawIp)) ? formatIp(rawIp) : DEFAULT_ESP32_IP;
+        const pingResult = await pingESP32(targetIp);
         if (!isComponentMountedRef.current) return;
-        if (pingResult && (pingResult.ok === true || pingResult.status === 'connected')) {
+
+        if (pingResult && pingResult.ok === true && pingResult.status === 'connected') {
+          const assignedIp = pingResult.ip ? formatIp(pingResult.ip) : targetIp;
           if (!isCurrentlyConnectedRef.current) {
             isCurrentlyConnectedRef.current = true;
             setConnected(true);
             setEspConnected(true);
-            if (pingResult.ip) updateESP32IP(pingResult.ip);
+            if (assignedIp !== esp32IP && !isStaleIp(assignedIp)) {
+              updateESP32IP(assignedIp);
+            }
           }
         } else {
           if (isCurrentlyConnectedRef.current) {
@@ -198,7 +178,7 @@ export default function HomePage() {
       } finally {
         inFlight = false;
       }
-    }, 10000);
+    }, 5000);
 
     const handleOnline = () => {
       checkHardwareLink(false);
@@ -227,7 +207,7 @@ export default function HomePage() {
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [checkHardwareLink, setEspConnected, updateESP32IP]);
+  }, [checkHardwareLink, setEspConnected, updateESP32IP, esp32IP]);
 
   // Card click with local connectivity verification guard
   const handleCardClick = (card) => {
@@ -268,6 +248,7 @@ export default function HomePage() {
               <button
                 onClick={() => checkHardwareLink(true)}
                 disabled={connecting}
+                title={connected ? 'RoboCam hardware link verified' : 'Click to verify RoboCam connection'}
                 className={`inline-flex items-center gap-2.5 px-4 py-2 rounded-full border backdrop-blur-md active:scale-[0.98] transition-all duration-300 ${connected
                   ? 'bg-green-500/10 border-green-500/40 shadow-[inset_0_0_12px_rgba(34,197,94,0.2),0_0_20px_rgba(34,197,94,0.25)] hover:bg-green-500/20'
                   : 'bg-white/5 border-white/20 hover:bg-white/10'
@@ -290,7 +271,7 @@ export default function HomePage() {
                   )}
                 </div>
                 <span className={`text-sm font-semibold tracking-wide ${connected ? 'text-green-400' : 'text-white/80'}`}>
-                  {connected ? 'Connected' : connecting ? 'Checking…' : 'Sync Link'}
+                  {connected ? 'CONNECTED' : connecting ? 'Checking…' : 'DISCONNECTED'}
                 </span>
               </button>
             </div>

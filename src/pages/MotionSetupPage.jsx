@@ -1,25 +1,37 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { BackButton, PageHeader, PrimaryButton, Toast, Modal, SecondaryButton } from '../components/UI';
+import { getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP } from '../utils/esp32';
 
-// ─── ESP32 communication – PROXY ROUTED ─────────────────────────────
+function getEffectiveIP(esp32IP) {
+  const raw = esp32IP || getESP32IP();
+  return (raw && !isStaleIp(raw)) ? formatIp(raw) : DEFAULT_ESP32_IP;
+}
+
+// ─── ESP32 communication – DIRECT BROWSER TO ESP32 ──────────────────
 async function sendJogCommand(direction, angleDeg, esp32IP) {
   const command = direction === 'right' ? 'right' : 'left';
-  const url = `/api/esp32/${command}?angle=${angleDeg}`;
+  const cleanIp = getEffectiveIP(esp32IP);
+  const url = `http://${cleanIp}/${command}?angle=${angleDeg}`;
 
   if (command === 'left') {
-    console.log(`Sending Servo Command: LEFT with angle ${angleDeg}`);
+    console.log(`Sending Servo Command: LEFT with angle ${angleDeg} to ${url}`);
   } else {
-    console.log(`Sending Servo Command: RIGHT with angle ${angleDeg}`);
+    console.log(`Sending Servo Command: RIGHT with angle ${angleDeg} to ${url}`);
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4000);
+
   try {
-    const response = await fetch(url, { method: 'POST' });
+    const response = await fetch(url, { method: 'GET', signal: controller.signal, cache: 'no-store' });
+    clearTimeout(timeoutId);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     console.log('Servo command executed successfully.');
     return response.json().catch(() => ({ ok: true }));
   } catch (err) {
-    console.error('Failed to communicate with ESP32 Servo via proxy.');
+    clearTimeout(timeoutId);
+    console.error('Failed to communicate with ESP32 Servo directly:', err);
     throw err;
   }
 }
@@ -189,8 +201,9 @@ export default function MotionSetupPage() {
       setStartPosition(pos);
       updateMotion({ startPosition: pos });
       // ─── Send to ESP32 ──────────────────────────────────────
-      if (esp32IP) {
-        fetch(`/api/esp32/set-start?angle=${pos}`)
+      const effectiveIP = getEffectiveIP(esp32IP);
+      if (effectiveIP) {
+        fetch(`http://${effectiveIP}/set-start?angle=${pos}`, { cache: 'no-store' })
           .catch(err => console.warn('set-start failed:', err));
       }
       setToast({ message: `Start locked at ${pos}`, type: 'success' });
@@ -204,8 +217,9 @@ export default function MotionSetupPage() {
       endPosRef.current = pos;
       setEndPosition(pos);
       updateMotion({ endPosition: pos });
-      if (esp32IP) {
-        fetch(`/api/esp32/set-end?angle=${pos}`)
+      const effectiveIP = getEffectiveIP(esp32IP);
+      if (effectiveIP) {
+        fetch(`http://${effectiveIP}/set-end?angle=${pos}`, { cache: 'no-store' })
           .catch(err => console.warn('set-end failed:', err));
       }
       setToast({ message: `End locked at ${pos}`, type: 'success' });
@@ -222,8 +236,7 @@ export default function MotionSetupPage() {
   // ─── Jog (single step) ──────────────────────────────────────────────────
   const jog = useCallback(async (direction) => {
     if (isMoving || isJogging) return;
-    // Fallback to localStorage in case AppContext hasn't synced the IP yet
-    const effectiveIP = esp32IP || localStorage.getItem('esp32_ip') || '';
+    const effectiveIP = getEffectiveIP(esp32IP);
     if (!effectiveIP) {
       setToast({ message: 'ESP32 IP not set – please reconnect from home page', type: 'error' });
       return;
@@ -247,8 +260,7 @@ export default function MotionSetupPage() {
 
   // ─── Move to target using multiple step commands ──────────────────────
   const moveToPosition = useCallback(async (targetPos, onProgress) => {
-    // Fallback to localStorage in case AppContext hasn't synced the IP yet
-    const effectiveIP = esp32IP || localStorage.getItem('esp32_ip') || '';
+    const effectiveIP = getEffectiveIP(esp32IP);
     if (!effectiveIP) throw new Error('ESP32 IP not set');
     const fromPos = currentPosRef.current;
     const totalUI = targetPos - fromPos;
@@ -292,8 +304,9 @@ export default function MotionSetupPage() {
     cancelMovementRef.current = false;
     setToast({ message: `Moving to Start (${sp})…`, type: 'info' });
     try {
+      const effectiveIP = getEffectiveIP(esp32IP);
       // Call /reset on ESP32 – the firmware will handle the smooth movement internally
-      const resetRes = await fetch(`/api/esp32/reset`, { method: 'POST' });
+      const resetRes = await fetch(`http://${effectiveIP}/reset`, { method: 'POST' });
       if (!resetRes.ok) throw new Error('Reset request failed');
       // For UI, we can animate the position to the target (we know the start value)
       // We'll just set the current position to start after a short delay (simulate movement)
@@ -326,8 +339,9 @@ export default function MotionSetupPage() {
     cancelMovementRef.current = false;
     setToast({ message: `Moving → End (${ep})…`, type: 'info' });
     try {
+      const effectiveIP = getEffectiveIP(esp32IP);
       // Call /start on ESP32 – firmware will sweep from Start to End
-      const startRes = await fetch(`/api/esp32/start`, { method: 'POST' });
+      const startRes = await fetch(`http://${effectiveIP}/start`, { method: 'POST' });
       if (!startRes.ok) throw new Error('Start request failed');
       // Update UI after a delay
       setTimeout(() => {
@@ -351,8 +365,9 @@ export default function MotionSetupPage() {
       setStatusText('Stopped');
       setToast({ message: 'Motion stopped', type: 'info' });
       // Also send /stop to ESP32 to halt any ongoing sweep
-      if (esp32IP) {
-        fetch(`/api/esp32/stop`, { method: 'POST' }).catch(() => { });
+      const effectiveIP = getEffectiveIP(esp32IP);
+      if (effectiveIP) {
+        fetch(`http://${effectiveIP}/stop`, { method: 'POST' }).catch(() => { });
       }
     }
   }, [isMoving, isJogging, esp32IP]);
