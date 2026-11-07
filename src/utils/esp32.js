@@ -1,5 +1,5 @@
-export const DEFAULT_ESP32_IP = '172.20.10.5';
-export const STALE_IPS = ['10.235.91.121'];
+export const DEFAULT_ESP32_IP = '10.156.166.121';
+export const STALE_IPS = ['172.20.10.5', '10.235.91.121'];
 
 /**
  * Clean and format IP address
