@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { BackButton, PageHeader, PrimaryButton, Toast, Modal, SecondaryButton } from '../components/UI';
-import { getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP } from '../utils/esp32';
+import { getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP, sendStartCommand, sendResetCommand, sendStopCommand } from '../utils/esp32';
 
 function getEffectiveIP(esp32IP) {
   const raw = esp32IP || getESP32IP();
@@ -9,19 +9,17 @@ function getEffectiveIP(esp32IP) {
 }
 
 // ─── ESP32 communication – DIRECT BROWSER TO ESP32 ──────────────────
-async function sendJogCommand(direction, angleDeg, esp32IP) {
+async function sendJogCommand(direction, speedVal, esp32IP) {
   const command = direction === 'right' ? 'right' : 'left';
   const cleanIp = getEffectiveIP(esp32IP);
-  const url = `http://${cleanIp}/${command}?angle=${angleDeg}`;
+  const speed = Number(speedVal);
+  const url = `http://${cleanIp}/${command}?speed=${speed}&value=${speed}&angle=${speed}`;
 
-  if (command === 'left') {
-    console.log(`Sending Servo Command: LEFT with angle ${angleDeg} to ${url}`);
-  } else {
-    console.log(`Sending Servo Command: RIGHT with angle ${angleDeg} to ${url}`);
-  }
+  console.log(`Sending Servo Command: ${command.toUpperCase()} with speed ${speed} to ${url}`);
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000);
+  // Allow sufficient time for step execution at slow speeds (e.g. speed 10 with 1500ms delay)
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
 
   try {
     const response = await fetch(url, { method: 'GET', signal: controller.signal, cache: 'no-store' });
@@ -86,6 +84,8 @@ export default function MotionSetupPage() {
 
   const [isJogging, setIsJogging] = useState(false);
   const [isMoving, setIsMoving] = useState(false);
+  const isJoggingRef = useRef(false);
+  const isMovingRef = useRef(false);
   const [toast, setToast] = useState(null);
   const [statusText, setStatusText] = useState('Ready');
   const cancelMovementRef = useRef(false);
@@ -194,7 +194,12 @@ export default function MotionSetupPage() {
     setCurrentPosition(v);
   }, []);
 
-  const handleSetButton = useCallback(() => {
+  const handleSetButton = useCallback(async () => {
+    if (isJogging || isMoving || isJoggingRef.current || isMovingRef.current) {
+      setToast({ message: 'Please wait for movement to finish', type: 'info' });
+      return;
+    }
+
     if (setPhase === 'start') {
       const pos = currentPosRef.current;
       startPosRef.current = pos;
@@ -203,8 +208,11 @@ export default function MotionSetupPage() {
       // ─── Send to ESP32 ──────────────────────────────────────
       const effectiveIP = getEffectiveIP(esp32IP);
       if (effectiveIP) {
-        fetch(`http://${effectiveIP}/set-start?angle=${pos}`, { cache: 'no-store' })
-          .catch(err => console.warn('set-start failed:', err));
+        try {
+          await fetch(`http://${effectiveIP}/set-start?angle=${pos}&position=${pos}`, { cache: 'no-store' });
+        } catch (err) {
+          console.warn('set-start failed:', err);
+        }
       }
       setToast({ message: `Start locked at ${pos}`, type: 'success' });
       setSetPhase('end');
@@ -219,12 +227,15 @@ export default function MotionSetupPage() {
       updateMotion({ endPosition: pos });
       const effectiveIP = getEffectiveIP(esp32IP);
       if (effectiveIP) {
-        fetch(`http://${effectiveIP}/set-end?angle=${pos}`, { cache: 'no-store' })
-          .catch(err => console.warn('set-end failed:', err));
+        try {
+          await fetch(`http://${effectiveIP}/set-end?angle=${pos}&position=${pos}`, { cache: 'no-store' });
+        } catch (err) {
+          console.warn('set-end failed:', err);
+        }
       }
       setToast({ message: `End locked at ${pos}`, type: 'success' });
     }
-  }, [setPhase, updateMotion, esp32IP]);
+  }, [setPhase, updateMotion, esp32IP, isJogging, isMoving]);
 
   const handleSliderChange = (e) => {
     const newAngle = Number(e.target.value);
@@ -235,144 +246,132 @@ export default function MotionSetupPage() {
 
   // ─── Jog (single step) ──────────────────────────────────────────────────
   const jog = useCallback(async (direction) => {
-    if (isMoving || isJogging) return;
+    if (isMoving || isJogging || isJoggingRef.current || isMovingRef.current) return;
     const effectiveIP = getEffectiveIP(esp32IP);
     if (!effectiveIP) {
       setToast({ message: 'ESP32 IP not set – please reconnect from home page', type: 'error' });
       return;
     }
+    isJoggingRef.current = true;
     setIsJogging(true);
-    setStatusText(direction === 'left' ? 'Moved Left' : 'Moved Right');
-    // ─── FIX: use current slider value (step length) ────────────────
-    const angle = packetAngleRef.current;
-    const deltaUI = angle / 10;   // UI arc moves proportionally
-    const next = clamp(currentPosRef.current + (direction === 'right' ? deltaUI : -deltaUI), RAIL_MIN, RAIL_MAX);
+    setStatusText(direction === 'left' ? 'Moving Left...' : 'Moving Right...');
+
+    const speed = Number(packetAngleRef.current ?? packetAngle);
+    // Constant UI step increment (5 units) so speed NEVER changes travel distance or target positions
+    const deltaUI = 5;
+
     try {
-      await sendJogCommand(direction, angle, effectiveIP);
+      const res = await sendJogCommand(direction, speed, effectiveIP);
+      if (res && res.ok === false) {
+        throw new Error(res.error || 'Movement rejected by ESP32');
+      }
+      const next = clamp(currentPosRef.current + (direction === 'right' ? deltaUI : -deltaUI), RAIL_MIN, RAIL_MAX);
       setCurrentPos(next);
+      setStatusText(direction === 'left' ? 'Moved Left' : 'Moved Right');
     } catch (err) {
-      setCurrentPos(next);
+      setStatusText('Ready');
       setToast({ message: `Motor command failed: ${err.message}`, type: 'error' });
     } finally {
+      isJoggingRef.current = false;
       setIsJogging(false);
     }
-  }, [isMoving, isJogging, setCurrentPos, esp32IP, packetAngleRef]);
-
-  // ─── Move to target using multiple step commands ──────────────────────
-  const moveToPosition = useCallback(async (targetPos, onProgress) => {
-    const effectiveIP = getEffectiveIP(esp32IP);
-    if (!effectiveIP) throw new Error('ESP32 IP not set');
-    const fromPos = currentPosRef.current;
-    const totalUI = targetPos - fromPos;
-    if (Math.abs(totalUI) < 0.01) return true;
-    const direction = totalUI > 0 ? 'right' : 'left';
-
-    // Calculate how many steps needed based on the current step length
-    const stepUI = packetAngleRef.current / 10;   // UI step per command
-    const steps = Math.ceil(Math.abs(totalUI) / stepUI);
-    const stepAngle = packetAngleRef.current;      // angle in degrees per command
-
-    for (let i = 0; i < steps; i++) {
-      if (cancelMovementRef.current) return false;
-      // Determine if this is the last step (maybe smaller to exactly hit target)
-      let thisUI = stepUI;
-      if (i === steps - 1) {
-        const remaining = targetPos - currentPosRef.current;
-        thisUI = remaining;
-      }
-      const thisAngle = Math.abs(thisUI) * 10;  // convert UI to angle
-      if (thisAngle < 1) break;
-
-      await sendJogCommand(direction, thisAngle, effectiveIP);
-      const newPos = clamp(currentPosRef.current + (direction === 'right' ? thisUI : -thisUI), RAIL_MIN, RAIL_MAX);
-      setCurrentPos(newPos);
-      if (onProgress) onProgress((i + 1) / steps);
-      // small delay between steps to let servo move smoothly
-      await new Promise(r => setTimeout(r, 50));
-    }
-    return true;
-  }, [setCurrentPos, esp32IP, packetAngleRef]);
+  }, [isMoving, isJogging, setCurrentPos, esp32IP, packetAngle]);
 
   // ─── Reset: move to Start ──────────────────────────────────────────────
   const resetToStart = useCallback(async () => {
-    if (isMoving || isJogging) return;
+    if (isMoving || isJogging || isMovingRef.current || isJoggingRef.current) return;
     const sp = startPosRef.current;
     if (sp === null) { setToast({ message: 'Start position not set', type: 'error' }); return; }
     if (Math.abs(currentPosRef.current - sp) < 0.01) { setToast({ message: 'Already at Start position', type: 'info' }); return; }
+    isMovingRef.current = true;
     setIsMoving(true);
     setStatusText('Moving to Start...');
     cancelMovementRef.current = false;
     setToast({ message: `Moving to Start (${sp})…`, type: 'info' });
     try {
       const effectiveIP = getEffectiveIP(esp32IP);
-      // Call /reset on ESP32 – the firmware will handle the smooth movement internally
-      const resetRes = await fetch(`http://${effectiveIP}/reset`, { method: 'POST' });
-      if (!resetRes.ok) throw new Error('Reset request failed');
-      // For UI, we can animate the position to the target (we know the start value)
-      // We'll just set the current position to start after a short delay (simulate movement)
-      // A better approach: poll status, but for simplicity we set it after some time.
-      // We'll use moveToPosition which sends multiple commands – this actually works
-      // because the firmware's /left and /right update the servo angle.
-      // But /reset already moves the servo to start internally; we just need to update UI.
-      // So we can just set the UI position to the start after a few seconds.
-      setTimeout(() => {
-        setCurrentPos(sp);
-        setToast({ message: `At Start (${sp})`, type: 'success' });
-        setIsMoving(false);
-        setStatusText('Ready');
-      }, 1500); // assume 1.5s for movement
+      // Send reset command to ESP32: firmware handles restart speed 100 with 150ms delay
+      // The frontend speed slider value is preserved and not altered
+      await sendResetCommand(effectiveIP);
+
+      // Once the ESP32 firmware finishes the physical movement, update UI position directly
+      setCurrentPos(sp);
+      setToast({ message: `At Start (${sp})`, type: 'success' });
+      isMovingRef.current = false;
+      setIsMoving(false);
+      setStatusText('Ready');
     } catch (err) {
       setToast({ message: `Reset failed: ${err.message}`, type: 'error' });
       setStatusText('Error');
+      isMovingRef.current = false;
       setIsMoving(false);
     }
-  }, [isMoving, isJogging, esp32IP]);
+  }, [isMoving, isJogging, esp32IP, setCurrentPos]);
 
   // ─── Start: move to End ──────────────────────────────────────────────
   const startMotion = useCallback(async () => {
-    if (isMoving || isJogging) return;
+    if (isMoving || isJogging || isMovingRef.current || isJoggingRef.current) return;
     const ep = endPosRef.current;
     if (ep === null) { setToast({ message: 'End position not set', type: 'error' }); return; }
     if (Math.abs(currentPosRef.current - ep) < 0.01) { setToast({ message: 'Already at End position', type: 'info' }); return; }
+    isMovingRef.current = true;
     setIsMoving(true);
     setStatusText('Moving to End...');
     cancelMovementRef.current = false;
     setToast({ message: `Moving → End (${ep})…`, type: 'info' });
     try {
       const effectiveIP = getEffectiveIP(esp32IP);
-      // Call /start on ESP32 – firmware will sweep from Start to End
-      const startRes = await fetch(`http://${effectiveIP}/start`, { method: 'POST' });
-      if (!startRes.ok) throw new Error('Start request failed');
-      // Update UI after a delay
-      setTimeout(() => {
-        setCurrentPos(ep);
-        setToast({ message: `Reached End (${ep})`, type: 'success' });
-        setIsMoving(false);
-        setStatusText('Ready');
-      }, 1500);
+      const selectedSpeed = Number(packetAngleRef.current ?? packetAngle);
+      console.log(`[START] Selected speed from slider: ${selectedSpeed}`);
+      console.log(`[START] Sending /start request with speed: ${selectedSpeed}`);
+
+      // Call sendStartCommand to ensure direct ESP32 request includes the speed parameter
+      // The ESP32 firmware executes step-by-step movement and step delays proportionally
+      await sendStartCommand({
+        startPosition: startPosRef.current,
+        endPosition: ep,
+        speed: selectedSpeed,
+        value: selectedSpeed,
+        angle: selectedSpeed,
+        packetAngle: selectedSpeed,
+      }, effectiveIP, selectedSpeed);
+
+      // Once the ESP32 finishes the physical movement, update UI to exact End position
+      setCurrentPos(ep);
+      setToast({ message: `Reached End (${ep})`, type: 'success' });
+      isMovingRef.current = false;
+      setIsMoving(false);
+      setStatusText('Ready');
     } catch (err) {
       setToast({ message: `Movement failed: ${err.message}`, type: 'error' });
       setStatusText('Error');
+      isMovingRef.current = false;
       setIsMoving(false);
     }
-  }, [isMoving, isJogging, esp32IP]);
+  }, [isMoving, isJogging, esp32IP, setCurrentPos, packetAngle]);
 
   const stopAllMotion = useCallback(() => {
-    if (isMoving || isJogging) {
+    if (isMoving || isJogging || isMovingRef.current || isJoggingRef.current) {
       cancelMovementRef.current = true;
+      isMovingRef.current = false;
+      isJoggingRef.current = false;
       setIsMoving(false);
       setIsJogging(false);
       setStatusText('Stopped');
       setToast({ message: 'Motion stopped', type: 'info' });
-      // Also send /stop to ESP32 to halt any ongoing sweep
+      // Send /stop to ESP32 to halt any ongoing movement
       const effectiveIP = getEffectiveIP(esp32IP);
       if (effectiveIP) {
-        fetch(`http://${effectiveIP}/stop`, { method: 'POST' }).catch(() => { });
+        sendStopCommand(effectiveIP).catch(() => { });
       }
     }
   }, [isMoving, isJogging, esp32IP]);
 
   const handleSaveClick = () => {
+    if (isMoving || isJogging || isMovingRef.current || isJoggingRef.current) {
+      setToast({ message: 'Please wait for movement to finish', type: 'info' });
+      return;
+    }
     const check = validateBoundaries(startPosition, endPosition);
     if (!check.valid) {
       setToast({ message: check.error, type: 'error' });
@@ -474,7 +473,7 @@ export default function MotionSetupPage() {
     rangePath = `M ${sp2.x} ${sp2.y} A ${ARC_R} ${ARC_R} 0 0 1 ${ep2.x} ${ep2.y}`;
   }
 
-  const anyMovement = isMoving || isJogging;
+  const anyMovement = isMoving || isJogging || isJoggingRef.current || isMovingRef.current;
   const sliderPercent = ((packetAngle - 10) / 90) * 100;
   const isStartPhase = setPhase === 'start';
   const setButtonLabel = isStartPhase

@@ -220,7 +220,8 @@ function CapturePage() {
 
     if (esp32IP) {
       try {
-        await sendStartCommand({ startPosition, endPosition, delay: delayMs, pauseDuration, preset: presetName });
+        const speedVal = motion?.packetAngle ?? 50;
+        await sendStartCommand({ startPosition, endPosition, speed: speedVal, delay: delayMs, pauseDuration, preset: presetName }, esp32IP, speedVal);
       } catch (e) { console.warn('ESP32 start failed:', e); }
     }
 

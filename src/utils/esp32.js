@@ -72,30 +72,41 @@ export function getESP32BaseUrl(ip) {
   return `http://${targetIp}`;
 }
 
+let lastUnreachableLoggedIp = null;
+
 /**
  * Direct ping to ESP32:
  * Requests http://<ESP32_IP>/ping with a 3-second timeout.
  * Verifies that response is ok and { ok: true, status: "connected" }.
  * Returns data object on success, false on failure.
+ *
+ * @param {string} [ip] - Target IP address (defaults to stored/default IP)
+ * @param {AbortSignal|{ signal?: AbortSignal, silent?: boolean }} [options] - External signal and options
  */
-export async function pingESP32(ip, externalSignal) {
+export async function pingESP32(ip, options) {
   const candidate = formatIp(ip);
   const targetIp = (candidate && !isStaleIp(candidate)) ? candidate : getESP32IP();
   if (!targetIp) return false;
 
+  const externalSignal = options instanceof AbortSignal ? options : options?.signal;
+  const silent = typeof options === 'object' && options !== null && 'silent' in options
+    ? Boolean(options.silent)
+    : false;
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 3000);
 
-  // If external signal aborts, abort our internal controller too
+  let onExternalAbort = null;
   if (externalSignal) {
     if (externalSignal.aborted) {
       clearTimeout(timeoutId);
       return false;
     }
-    externalSignal.addEventListener('abort', () => {
+    onExternalAbort = () => {
       clearTimeout(timeoutId);
       controller.abort();
-    });
+    };
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
   try {
@@ -106,21 +117,40 @@ export async function pingESP32(ip, externalSignal) {
       headers: { 'Accept': 'application/json' }
     });
     clearTimeout(timeoutId);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
 
     if (response.ok) {
       const data = await response.json();
       if (data && data.ok === true && data.status === 'connected') {
+        if (lastUnreachableLoggedIp === targetIp) {
+          console.log(`[RoboCam] Hardware connection restored at http://${targetIp}`);
+          lastUnreachableLoggedIp = null;
+        }
         return data;
       }
-      console.warn(`[RoboCam] ESP32 ping responded but verification failed:`, data);
+      if (!silent) {
+        console.warn(`[RoboCam] ESP32 ping responded but verification failed:`, data);
+      }
     } else {
-      console.warn(`[RoboCam] ESP32 ping returned HTTP ${response.status}`);
+      if (!silent) {
+        console.warn(`[RoboCam] ESP32 ping returned HTTP ${response.status}`);
+      }
     }
     return false;
   } catch (err) {
     clearTimeout(timeoutId);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
     if (err.name !== 'AbortError') {
-      console.error(`[RoboCam] Direct communication to http://${targetIp}/ping failed:`, err);
+      if (!silent) {
+        console.error(`[RoboCam] Direct communication to http://${targetIp}/ping failed:`, err);
+      } else if (lastUnreachableLoggedIp !== targetIp) {
+        console.warn(`[RoboCam] ESP32 currently unreachable at http://${targetIp}/ping (periodic checks running quietly)`);
+        lastUnreachableLoggedIp = targetIp;
+      }
     }
     return false;
   }
@@ -135,18 +165,89 @@ export async function discoverESP32() {
 
 /**
  * Direct Start Motion command
+ * Initiates movement from Start to End position using the selected speed.
+ * The ESP32 executes step-by-step movement and delays (e.g., 1500ms at speed 10, 150ms at speed 100).
  */
-export async function sendStartCommand(motionData, ip) {
+export async function sendStartCommand(motionData, ip, speed) {
   const baseUrl = getESP32BaseUrl(ip);
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  // Allow sufficient time for the motor to physically complete all steps at slow speeds (e.g. 1500ms/step)
+  const timeoutId = setTimeout(() => controller.abort(), 180000); // 3 minutes timeout
+
+  const selectedSpeed = speed !== undefined
+    ? Number(speed)
+    : (motionData?.speed !== undefined
+      ? Number(motionData.speed)
+      : (motionData?.value !== undefined
+        ? Number(motionData.value)
+        : (motionData?.angle !== undefined
+          ? Number(motionData.angle)
+          : (motionData?.packetAngle !== undefined ? Number(motionData.packetAngle) : undefined))));
+
+  const queryParams = new URLSearchParams();
+  if (selectedSpeed !== undefined && !isNaN(selectedSpeed)) {
+    queryParams.set('speed', selectedSpeed);
+    queryParams.set('value', selectedSpeed);
+    queryParams.set('angle', selectedSpeed);
+  }
+  const queryString = queryParams.toString() ? `?${queryParams.toString()}` : '';
+  const url = `${baseUrl}/start${queryString}`;
+
+  console.log(`[START API] Selected speed: ${selectedSpeed}, Sending /start request to ${url}`);
 
   try {
-    const response = await fetch(`${baseUrl}/start`, {
+    // Proactively synchronize /setspeed on the ESP32 and await confirmation before /start executes
+    if (selectedSpeed !== undefined && !isNaN(selectedSpeed)) {
+      try {
+        await fetch(`${baseUrl}/setspeed?value=${selectedSpeed}&speed=${selectedSpeed}`, {
+          method: 'GET',
+          cache: 'no-store',
+          headers: { 'Accept': 'application/json' }
+        });
+      } catch (e) {
+        console.warn('[START API] /setspeed sync warning:', e);
+      }
+    }
+
+    const payload = {
+      ...(motionData || {}),
+      ...(selectedSpeed !== undefined ? { speed: selectedSpeed, value: selectedSpeed, angle: selectedSpeed } : {})
+    };
+
+    const response = await fetch(url, {
       method: 'POST',
       signal: controller.signal,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(motionData || {}),
+      body: JSON.stringify(payload),
+    });
+    clearTimeout(timeoutId);
+
+    if (!response.ok) throw new Error(`ESP32 returned error status: ${response.status}`);
+    return await response.json().catch(() => ({ ok: true }));
+  } catch (err) {
+    clearTimeout(timeoutId);
+    throw err;
+  }
+}
+
+/**
+ * Direct Reset Motion command
+ * Moves the motor back to Start position.
+ * The ESP32 firmware handles the restart at speed 100 with 150 ms step delay.
+ * Does NOT alter the frontend speed slider state.
+ */
+export async function sendResetCommand(ip) {
+  const baseUrl = getESP32BaseUrl(ip);
+  const controller = new AbortController();
+  // Allow sufficient time for the motor to physically return to Start position
+  const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 minutes timeout
+
+  try {
+    const response = await fetch(`${baseUrl}/reset?speed=100&value=100&angle=100`, {
+      method: 'POST',
+      signal: controller.signal,
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' }
     });
     clearTimeout(timeoutId);
 

@@ -67,6 +67,9 @@ export default function HomePage() {
 
   const isCurrentlyConnectedRef = useRef(false);
   const isComponentMountedRef = useRef(true);
+  const isPingInFlightRef = useRef(false);
+  const activeAbortControllerRef = useRef(null);
+  const pollTimerRef = useRef(null);
 
   // --- Splash animation ---
   useEffect(() => {
@@ -95,17 +98,44 @@ export default function HomePage() {
   const checkHardwareLink = useCallback(async (showToastFeedback = true) => {
     if (!isComponentMountedRef.current) return false;
 
+    // Clear any pending background poll timer so checks don't pile up
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+
+    // If an existing background ping is in-flight and user requested immediate feedback, abort the background one
+    if (isPingInFlightRef.current) {
+      if (showToastFeedback && activeAbortControllerRef.current) {
+        activeAbortControllerRef.current.abort();
+      } else {
+        return false;
+      }
+    }
+
+    const abortController = new AbortController();
+    activeAbortControllerRef.current = abortController;
+    isPingInFlightRef.current = true;
+
+    if (showToastFeedback) {
+      setConnecting(true);
+    }
+
     const rawIp = esp32IP || getESP32IP();
     const targetIp = (rawIp && !isStaleIp(rawIp)) ? formatIp(rawIp) : DEFAULT_ESP32_IP;
 
-    setConnecting(true);
-
+    let isSuccessful = false;
     try {
-      const data = await pingESP32(targetIp);
+      const data = await pingESP32(targetIp, {
+        signal: abortController.signal,
+        silent: !showToastFeedback
+      });
+
       if (!isComponentMountedRef.current) return false;
 
       // Verify response status and structure: ok === true and status === "connected"
       if (data && data.ok === true && data.status === 'connected') {
+        isSuccessful = true;
         isCurrentlyConnectedRef.current = true;
         const assignedIp = data.ip ? formatIp(data.ip) : targetIp;
         if (assignedIp !== esp32IP && !isStaleIp(assignedIp)) {
@@ -117,13 +147,17 @@ export default function HomePage() {
         if (showToastFeedback) {
           setToast({ message: 'CONNECTED: RoboCam hardware link verified!', type: 'success' });
         }
-        return true;
       }
     } catch {
-      // Handled below on failure
+      // Aborts or network failures handled below
+    } finally {
+      if (activeAbortControllerRef.current === abortController) {
+        activeAbortControllerRef.current = null;
+        isPingInFlightRef.current = false;
+      }
     }
 
-    if (isComponentMountedRef.current) {
+    if (!isSuccessful && isComponentMountedRef.current) {
       setConnecting(false);
       setConnected(false);
       setEspConnected(false);
@@ -132,67 +166,46 @@ export default function HomePage() {
         setToast({ message: 'DISCONNECTED: RoboCam unreachable. Check Wi-Fi link.', type: 'error' });
       }
     }
-    return false;
+
+    // Controlled retry scheduling:
+    // When connected, check health every 5s.
+    // When disconnected, wait 10s to avoid continuous timeout flooding.
+    if (isComponentMountedRef.current && !document.hidden) {
+      const nextDelay = isSuccessful ? 5000 : 10000;
+      pollTimerRef.current = setTimeout(() => {
+        checkHardwareLinkRef.current?.(false);
+      }, nextDelay);
+    }
+
+    return isSuccessful;
   }, [esp32IP, updateESP32IP, setEspConnected]);
+
+  const checkHardwareLinkRef = useRef(checkHardwareLink);
+  checkHardwareLinkRef.current = checkHardwareLink;
 
   // Connection monitoring & network change detection
   useEffect(() => {
     isComponentMountedRef.current = true;
 
-    // Perform instant verification on startup
-    checkHardwareLink(false);
-
-    let inFlight = false;
-    const interval = setInterval(async () => {
-      if (inFlight || !isComponentMountedRef.current || document.hidden) return;
-      inFlight = true;
-      try {
-        const rawIp = esp32IP || getESP32IP();
-        const targetIp = (rawIp && !isStaleIp(rawIp)) ? formatIp(rawIp) : DEFAULT_ESP32_IP;
-        const pingResult = await pingESP32(targetIp);
-        if (!isComponentMountedRef.current) return;
-
-        if (pingResult && pingResult.ok === true && pingResult.status === 'connected') {
-          const assignedIp = pingResult.ip ? formatIp(pingResult.ip) : targetIp;
-          if (!isCurrentlyConnectedRef.current) {
-            isCurrentlyConnectedRef.current = true;
-            setConnected(true);
-            setEspConnected(true);
-            if (assignedIp !== esp32IP && !isStaleIp(assignedIp)) {
-              updateESP32IP(assignedIp);
-            }
-          }
-        } else {
-          if (isCurrentlyConnectedRef.current) {
-            isCurrentlyConnectedRef.current = false;
-            setConnected(false);
-            setEspConnected(false);
-          }
-        }
-      } catch {
-        if (isComponentMountedRef.current && isCurrentlyConnectedRef.current) {
-          isCurrentlyConnectedRef.current = false;
-          setConnected(false);
-          setEspConnected(false);
-        }
-      } finally {
-        inFlight = false;
-      }
-    }, 5000);
+    // Perform initial verification on startup (aborted cleanly if StrictMode unmounts)
+    checkHardwareLinkRef.current?.(false);
 
     const handleOnline = () => {
-      checkHardwareLink(false);
+      checkHardwareLinkRef.current?.(false);
     };
 
     const handleOffline = () => {
+      if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+      if (activeAbortControllerRef.current) activeAbortControllerRef.current.abort();
       setConnected(false);
       setEspConnected(false);
       isCurrentlyConnectedRef.current = false;
+      setConnecting(false);
     };
 
     const handleVisibility = () => {
       if (!document.hidden) {
-        checkHardwareLink(false);
+        checkHardwareLinkRef.current?.(false);
       }
     };
 
@@ -202,12 +215,17 @@ export default function HomePage() {
 
     return () => {
       isComponentMountedRef.current = false;
-      clearInterval(interval);
+      if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+      if (activeAbortControllerRef.current) {
+        activeAbortControllerRef.current.abort();
+        activeAbortControllerRef.current = null;
+      }
+      isPingInFlightRef.current = false;
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [checkHardwareLink, setEspConnected, updateESP32IP, esp32IP]);
+  }, [checkHardwareLink]);
 
   // Card click with local connectivity verification guard
   const handleCardClick = (card) => {

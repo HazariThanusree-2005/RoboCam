@@ -238,10 +238,13 @@ void handleOptions() {
 //  EXECUTE A SINGLE STEP (direction: 0=LEFT, 1=RIGHT)
 // ============================================================
 void executeStep(int direction, int speedValue) {
-  // Map speedValue (10..100) to duration (50..500 ms)
-  int duration = map(speedValue, 10, 100, 50, 500);
-  if (duration < 10) duration = 10;
-  if (duration > 800) duration = 800;
+  // Servo physical rotation speed:
+  // Continuous rotation servo offset from neutral (90°):
+  // Speed 10  -> offset = 15 (very slow rotation: 75° left / 105° right)
+  // Speed 100 -> offset = 90 (maximum speed rotation: 0° left / 180° right)
+  int speedClamped = constrain(speedValue, 10, 100);
+  int offset = map(speedClamped, 10, 100, 15, 90);
+  int duration = 180; // duration for one single mechanical step
 
   if (direction == 0) {  // LEFT
     if (LEFT_LIMIT_TRIGGERED) {
@@ -249,21 +252,21 @@ void executeStep(int direction, int speedValue) {
       sendJson(403, "{\"ok\":false,\"reason\":\"left_limit_reached\"}");
       return;
     }
-    myServo.write(0);
-    Serial.println("[SERVO] Moving LEFT");
+    myServo.write(90 - offset);
+    Serial.printf("[SERVO] Moving LEFT (speed %d, angle %d)\n", speedClamped, 90 - offset);
   } else {  // RIGHT
     if (RIGHT_LIMIT_TRIGGERED) {
       Serial.println("[LIMIT] Right limit reached – right movement blocked");
       sendJson(403, "{\"ok\":false,\"reason\":\"right_limit_reached\"}");
       return;
     }
-    myServo.write(180);
-    Serial.println("[SERVO] Moving RIGHT");
+    myServo.write(90 + offset);
+    Serial.printf("[SERVO] Moving RIGHT (speed %d, angle %d)\n", speedClamped, 90 + offset);
   }
 
-  // Rotate for the computed duration, checking limit switches every 10 ms
+  // Rotate for the step duration, checking limit switches every 10 ms
   unsigned long startTime = millis();
-  while (millis() - startTime < duration) {
+  while (millis() - startTime < (unsigned long)duration) {
     delay(10);
     if (direction == 0 && LEFT_LIMIT_TRIGGERED) {
       myServo.write(90);
@@ -279,7 +282,7 @@ void executeStep(int direction, int speedValue) {
     }
   }
 
-  // Stop at neutral
+  // Stop at neutral (neutral = stopped for continuous rotation servo)
   myServo.write(90);
   Serial.println("[SERVO] Step completed – returned to neutral");
 }
@@ -296,8 +299,18 @@ void executeSteps(int targetStep, int speedValue) {
   int diff = targetStep - stepPosition;  // positive = move RIGHT, negative = move LEFT
   int direction = (diff > 0) ? 1 : 0;    // 1=RIGHT, 0=LEFT
   int count = abs(diff);
+  int speedClamped = constrain(speedValue, 10, 100);
 
-  Serial.printf("[POSITION] Moving %d steps %s using speed %d\n", count, direction ? "RIGHT" : "LEFT", speedValue);
+  // Proportional delay between consecutive steps according to speed table:
+  // Speed 10  -> 1500 ms delay (VERY SLOW)
+  // Speed 50  ->  900 ms delay (MEDIUM)
+  // Speed 100 ->  150 ms delay (VERY FAST)
+  int stepDelay = map(speedClamped, 10, 100, 1500, 150);
+  if (stepDelay < 150) stepDelay = 150;
+  if (stepDelay > 1500) stepDelay = 1500;
+
+  Serial.printf("[POSITION] Moving %d steps %s using speed %d (delay between steps: %d ms)\n",
+                count, direction ? "RIGHT" : "LEFT", speedClamped, stepDelay);
 
   for (int i = 0; i < count; i++) {
     // Check if limit is reached before the step
@@ -310,10 +323,14 @@ void executeSteps(int targetStep, int speedValue) {
       break;
     }
 
-    executeStep(direction, speedValue);
+    executeStep(direction, speedClamped);
     stepPosition += (direction == 1) ? 1 : -1;
     Serial.printf("[POSITION] Step %d/%d, position=%d\n", i+1, count, stepPosition);
-    delay(20);  // small pause between steps for stability
+
+    // Wait the required proportional delay between movement steps
+    if (i < count - 1) {
+      delay(stepDelay);
+    }
   }
 
   Serial.printf("[POSITION] Final position: %d\n", stepPosition);
@@ -393,7 +410,12 @@ void handleConnect() {
 
 // ─── UPDATE SPEED ─────────────────────────────────────────────
 void handleSetSpeed() {
-  int speed = server.hasArg("value") ? server.arg("value").toInt() : 50;
+  int speed = 50;
+  if (server.hasArg("speed")) {
+    speed = server.arg("speed").toInt();
+  } else if (server.hasArg("value")) {
+    speed = server.arg("value").toInt();
+  }
   if (speed < 10) speed = 10;
   if (speed > 100) speed = 100;
   currentSpeed = speed;
@@ -403,7 +425,14 @@ void handleSetSpeed() {
 
 // ─── LEFT / RIGHT (single step) ──────────────────────────────
 void handleRight() {
-  int speedValue = server.hasArg("angle") ? server.arg("angle").toInt() : 50;
+  int speedValue = currentSpeed;
+  if (server.hasArg("speed")) {
+    speedValue = server.arg("speed").toInt();
+  } else if (server.hasArg("value")) {
+    speedValue = server.arg("value").toInt();
+  } else if (server.hasArg("angle")) {
+    speedValue = server.arg("angle").toInt();
+  }
   if (speedValue < 10) speedValue = 10;
   if (speedValue > 100) speedValue = 100;
   currentSpeed = speedValue;
@@ -415,7 +444,14 @@ void handleRight() {
 }
 
 void handleLeft() {
-  int speedValue = server.hasArg("angle") ? server.arg("angle").toInt() : 50;
+  int speedValue = currentSpeed;
+  if (server.hasArg("speed")) {
+    speedValue = server.arg("speed").toInt();
+  } else if (server.hasArg("value")) {
+    speedValue = server.arg("value").toInt();
+  } else if (server.hasArg("angle")) {
+    speedValue = server.arg("angle").toInt();
+  }
   if (speedValue < 10) speedValue = 10;
   if (speedValue > 100) speedValue = 100;
   currentSpeed = speedValue;
@@ -441,18 +477,27 @@ void handleSetEnd() {
 
 // ─── RESET ──────────────────────────────────────────────────────
 void handleReset() {
-  Serial.println("[HTTP] POST /reset -> Moving to Start position");
+  Serial.println("[HTTP] POST /reset -> Moving to Start position at speed 100");
   if (startStep == stepPosition) {
     sendJson(200, "{\"ok\":true,\"message\":\"Already at Start\"}");
     return;
   }
-  executeSteps(startStep, currentSpeed);
+  // The ESP32 firmware forces restart speed to 100 and uses 150 ms delay
+  executeSteps(startStep, 100);
   sendJson(200, "{\"ok\":true,\"target\":" + String(startStep) + ",\"position\":" + String(stepPosition) + "}");
 }
 
 // ─── START ──────────────────────────────────────────────────────
 void handleStart() {
   Serial.println("[HTTP] POST /start -> Executing sweep to End position");
+  if (server.hasArg("speed")) {
+    currentSpeed = server.arg("speed").toInt();
+  } else if (server.hasArg("value")) {
+    currentSpeed = server.arg("value").toInt();
+  }
+  if (currentSpeed < 10) currentSpeed = 10;
+  if (currentSpeed > 100) currentSpeed = 100;
+
   if (endStep == stepPosition) {
     sendJson(200, "{\"ok\":true,\"message\":\"Already at End\"}");
     return;
