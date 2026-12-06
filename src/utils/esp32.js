@@ -1,5 +1,7 @@
-export const DEFAULT_ESP32_IP = '10.156.166.121';
-export const STALE_IPS = ['172.20.10.5', '10.235.91.121'];
+export const DEFAULT_ESP32_IP = '10.223.162.121';
+export const ESP32_IP_STORAGE_KEY = 'esp32_ip';
+const ESP32_IP_STORAGE_VERSION_KEY = 'esp32_ip_storage_version';
+const ESP32_IP_STORAGE_VERSION = '2';
 
 /**
  * Clean and format IP address
@@ -10,149 +12,168 @@ export function formatIp(ip) {
 }
 
 /**
- * Check if an IP address is considered stale / obsolete
+ * Return a normalized IPv4 address, or an empty string when invalid.
  */
-export function isStaleIp(ip) {
+export function normalizeESP32IP(ip) {
   const clean = formatIp(ip);
-  if (!clean) return true;
-  return STALE_IPS.includes(clean);
+  const octets = clean.split('.');
+  if (octets.length !== 4 || octets.some(octet => !/^\d{1,3}$/.test(octet))) return '';
+  if (octets.some(octet => Number(octet) > 255)) return '';
+  return octets.map(Number).join('.');
+}
+
+export function isValidESP32IP(ip) {
+  return Boolean(normalizeESP32IP(ip));
+}
+
+function initializeIPStorage() {
+  try {
+    if (localStorage.getItem(ESP32_IP_STORAGE_VERSION_KEY) !== ESP32_IP_STORAGE_VERSION) {
+      localStorage.removeItem(ESP32_IP_STORAGE_KEY);
+      localStorage.setItem(ESP32_IP_STORAGE_VERSION_KEY, ESP32_IP_STORAGE_VERSION);
+    }
+  } catch (error) {
+    console.warn('[RoboCam] Could not initialize saved ESP32 IP settings:', error);
+  }
 }
 
 /**
  * Get saved ESP32 IP from localStorage or fall back to default.
- * Automatically purges known stale IP addresses.
  */
 export function getESP32IP() {
+  initializeIPStorage();
   try {
-    const saved = localStorage.getItem('esp32_ip');
-    const clean = formatIp(saved);
-    if (clean && !isStaleIp(clean)) {
-      return clean;
-    }
-  } catch {
-    // localStorage might fail in restricted environments
+    const saved = normalizeESP32IP(localStorage.getItem(ESP32_IP_STORAGE_KEY));
+    return saved || DEFAULT_ESP32_IP;
+  } catch (error) {
+    console.warn('[RoboCam] Could not read saved ESP32 IP settings:', error);
+    return DEFAULT_ESP32_IP;
   }
-  // If no saved IP or stale IP detected, reset to current ESP32 IP
-  try {
-    localStorage.setItem('esp32_ip', DEFAULT_ESP32_IP);
-  } catch { }
-  return DEFAULT_ESP32_IP;
 }
 
 /**
- * Save ESP32 IP to localStorage, dispatch update event, and optionally notify backend
+ * Save ESP32 IP to localStorage and notify other app components.
  */
 export function setESP32IP(ip) {
-  if (!ip) return;
-  const cleanIp = formatIp(ip);
-  if (isStaleIp(cleanIp)) return;
-
-  try {
-    localStorage.setItem('esp32_ip', cleanIp);
-  } catch { }
+  const cleanIp = normalizeESP32IP(ip);
+  if (!cleanIp) throw new Error('Enter a valid IPv4 address.');
+  initializeIPStorage();
+  localStorage.setItem(ESP32_IP_STORAGE_KEY, cleanIp);
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('esp32_ip_updated', { detail: cleanIp }));
   }
 
-  // Optional sync with local backend proxy if running
   fetch('/api/set-esp32-ip', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ip: cleanIp }),
-  }).catch(() => { });
+  }).catch(error => {
+    console.warn('[RoboCam] Optional local IP sync is unavailable:', error);
+  });
 }
 
 /**
  * Base URL for direct ESP32 HTTP communication
  */
 export function getESP32BaseUrl(ip) {
-  const candidate = formatIp(ip);
-  const targetIp = (candidate && !isStaleIp(candidate)) ? candidate : getESP32IP();
+  const targetIp = ip ? normalizeESP32IP(ip) : getESP32IP();
+  if (!targetIp) throw new Error('Enter a valid ESP32 IPv4 address.');
   return `http://${targetIp}`;
 }
 
-let lastUnreachableLoggedIp = null;
+/**
+ * Make a direct browser request to an ESP32 endpoint.
+ */
+export function fetchESP32(path, options = {}, ip) {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
+    throw new Error('ESP32 endpoint must be a path beginning with one slash.');
+  }
+  return fetch(`${getESP32BaseUrl(ip)}${path}`, options);
+}
+
+export class ESP32ConnectionError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'ESP32ConnectionError';
+    this.code = code;
+  }
+}
 
 /**
  * Direct ping to ESP32:
  * Requests http://<ESP32_IP>/ping with a 3-second timeout.
  * Verifies that response is ok and { ok: true, status: "connected" }.
- * Returns data object on success, false on failure.
+ * Returns the response data on success and throws a descriptive error on failure.
  *
  * @param {string} [ip] - Target IP address (defaults to stored/default IP)
  * @param {AbortSignal|{ signal?: AbortSignal, silent?: boolean }} [options] - External signal and options
  */
 export async function pingESP32(ip, options) {
-  const candidate = formatIp(ip);
-  const targetIp = (candidate && !isStaleIp(candidate)) ? candidate : getESP32IP();
-  if (!targetIp) return false;
-
-  const externalSignal = options instanceof AbortSignal ? options : options?.signal;
+  const targetIp = ip ? normalizeESP32IP(ip) : getESP32IP();
+  if (!targetIp) throw new Error('Enter a valid ESP32 IPv4 address.');
+  const isSignal = typeof AbortSignal !== 'undefined' && options instanceof AbortSignal;
+  const externalSignal = isSignal ? options : options?.signal;
   const silent = typeof options === 'object' && options !== null && 'silent' in options
     ? Boolean(options.silent)
     : false;
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 3000);
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 3000);
 
   let onExternalAbort = null;
   if (externalSignal) {
     if (externalSignal.aborted) {
       clearTimeout(timeoutId);
-      return false;
+      throw new DOMException('The connection check was cancelled.', 'AbortError');
     }
     onExternalAbort = () => {
-      clearTimeout(timeoutId);
       controller.abort();
     };
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
   try {
-    const response = await fetch(`http://${targetIp}/ping`, {
+    const response = await fetchESP32('/ping', {
       method: 'GET',
       signal: controller.signal,
       cache: 'no-store',
       headers: { 'Accept': 'application/json' }
-    });
-    clearTimeout(timeoutId);
-    if (externalSignal && onExternalAbort) {
-      externalSignal.removeEventListener('abort', onExternalAbort);
+    }, targetIp);
+    if (!response.ok) {
+      throw new ESP32ConnectionError('http', `ESP32 returned HTTP ${response.status} for /ping.`);
     }
 
-    if (response.ok) {
-      const data = await response.json();
-      if (data && data.ok === true && data.status === 'connected') {
-        if (lastUnreachableLoggedIp === targetIp) {
-          console.log(`[RoboCam] Hardware connection restored at http://${targetIp}`);
-          lastUnreachableLoggedIp = null;
-        }
-        return data;
-      }
-      if (!silent) {
-        console.warn(`[RoboCam] ESP32 ping responded but verification failed:`, data);
-      }
-    } else {
-      if (!silent) {
-        console.warn(`[RoboCam] ESP32 ping returned HTTP ${response.status}`);
-      }
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      throw new ESP32ConnectionError('invalid-response', 'ESP32 /ping did not return valid JSON.');
     }
-    return false;
+    if (!data || data.ok !== true || data.status !== 'connected') {
+      throw new ESP32ConnectionError('invalid-response', 'ESP32 /ping response did not confirm a connection.');
+    }
+    return data;
   } catch (err) {
+    let error = err;
+    if (timedOut) {
+      error = new ESP32ConnectionError('timeout', `Connection to ${targetIp} timed out after 3 seconds.`);
+    } else if (!(err instanceof ESP32ConnectionError) && err.name !== 'AbortError') {
+      error = new ESP32ConnectionError('network', `Could not reach http://${targetIp}/ping.`);
+    }
+    if (!silent && error.name !== 'AbortError') {
+      console.warn('[RoboCam] ESP32 connection check failed:', error);
+    }
+    throw error;
+  } finally {
     clearTimeout(timeoutId);
     if (externalSignal && onExternalAbort) {
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
-    if (err.name !== 'AbortError') {
-      if (!silent) {
-        console.error(`[RoboCam] Direct communication to http://${targetIp}/ping failed:`, err);
-      } else if (lastUnreachableLoggedIp !== targetIp) {
-        console.warn(`[RoboCam] ESP32 currently unreachable at http://${targetIp}/ping (periodic checks running quietly)`);
-        lastUnreachableLoggedIp = targetIp;
-      }
-    }
-    return false;
   }
 }
 
@@ -199,11 +220,11 @@ export async function sendStartCommand(motionData, ip, speed) {
     // Proactively synchronize /setspeed on the ESP32 and await confirmation before /start executes
     if (selectedSpeed !== undefined && !isNaN(selectedSpeed)) {
       try {
-        await fetch(`${baseUrl}/setspeed?value=${selectedSpeed}&speed=${selectedSpeed}`, {
+        await fetchESP32(`/setspeed?value=${selectedSpeed}&speed=${selectedSpeed}`, {
           method: 'GET',
           cache: 'no-store',
           headers: { 'Accept': 'application/json' }
-        });
+        }, ip);
       } catch (e) {
         console.warn('[START API] /setspeed sync warning:', e);
       }
@@ -214,12 +235,12 @@ export async function sendStartCommand(motionData, ip, speed) {
       ...(selectedSpeed !== undefined ? { speed: selectedSpeed, value: selectedSpeed, angle: selectedSpeed } : {})
     };
 
-    const response = await fetch(url, {
+    const response = await fetchESP32(`/start${queryString}`, {
       method: 'POST',
       signal: controller.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    }, ip);
     clearTimeout(timeoutId);
 
     if (!response.ok) throw new Error(`ESP32 returned error status: ${response.status}`);
@@ -237,18 +258,17 @@ export async function sendStartCommand(motionData, ip, speed) {
  * Does NOT alter the frontend speed slider state.
  */
 export async function sendResetCommand(ip) {
-  const baseUrl = getESP32BaseUrl(ip);
   const controller = new AbortController();
   // Allow sufficient time for the motor to physically return to Start position
   const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 minutes timeout
 
   try {
-    const response = await fetch(`${baseUrl}/reset?speed=100&value=100&angle=100`, {
+    const response = await fetchESP32('/reset?speed=100&value=100&angle=100', {
       method: 'POST',
       signal: controller.signal,
       cache: 'no-store',
       headers: { 'Accept': 'application/json' }
-    });
+    }, ip);
     clearTimeout(timeoutId);
 
     if (!response.ok) throw new Error(`ESP32 returned error status: ${response.status}`);
@@ -263,15 +283,14 @@ export async function sendResetCommand(ip) {
  * Direct Stop Motion command
  */
 export async function sendStopCommand(ip) {
-  const baseUrl = getESP32BaseUrl(ip);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 3000);
 
   try {
-    const response = await fetch(`${baseUrl}/stop`, {
+    const response = await fetchESP32('/stop', {
       method: 'POST',
       signal: controller.signal,
-    });
+    }, ip);
     clearTimeout(timeoutId);
     return response.ok;
   } catch (err) {
@@ -285,16 +304,15 @@ export async function sendStopCommand(ip) {
  * Scan Wi-Fi networks directly from ESP32
  */
 export async function scanWifiNetworks(targetIp) {
-  const baseUrl = getESP32BaseUrl(targetIp);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 8000);
 
   try {
-    const response = await fetch(`${baseUrl}/scan`, {
+    const response = await fetchESP32('/scan', {
       method: 'GET',
       signal: controller.signal,
       cache: 'no-store',
-    });
+    }, targetIp);
     clearTimeout(timeoutId);
 
     if (!response.ok) throw new Error(`Scan failed with status: ${response.status}`);
@@ -309,7 +327,6 @@ export async function scanWifiNetworks(targetIp) {
  * Send Wi-Fi credentials directly to ESP32
  */
 export async function sendWifiCredentials(ssid, password, targetIp) {
-  const baseUrl = getESP32BaseUrl(targetIp);
   const bodyParams = new URLSearchParams();
   bodyParams.append('ssid', ssid);
   bodyParams.append('password', password);
@@ -318,12 +335,12 @@ export async function sendWifiCredentials(ssid, password, targetIp) {
   const timeoutId = setTimeout(() => controller.abort(), 10000);
 
   try {
-    const response = await fetch(`${baseUrl}/connect`, {
+    const response = await fetchESP32('/connect', {
       method: 'POST',
       signal: controller.signal,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: bodyParams.toString(),
-    });
+    }, targetIp);
     clearTimeout(timeoutId);
 
     if (!response.ok) {

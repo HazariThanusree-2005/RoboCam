@@ -37,7 +37,8 @@ Look for `IPv4 Address` under your WiFi adapter.
 ## 📱 Features
 
 ### 🏠 Home
-- Connect to your ESP32 by tapping the status badge and entering its IP
+- Set the ESP32 IP in the Home screen and select **Save IP**
+- Select **Connect** to verify the ESP32 and grant Chrome Local Network Access if prompted
 - Navigate to all 4 main sections
 
 ### ⚙️ Motion Setup
@@ -152,7 +153,10 @@ npm run preview
 
 **ESP32 not connecting?**
 - Confirm both devices are on same WiFi
-- Check ESP32 has CORS headers enabled
+- Confirm the ESP32 IP shown on the Home screen matches its current address
+- Select **Connect** and allow Local Network Access for the site if Chrome prompts
+- If Local Network Access was denied, allow it in Chrome Site settings and select **Connect** again
+- Check the ESP32 has CORS headers enabled
 - Test the IP directly in browser: `http://<ESP32-IP>/ping`
 
 **npm install fails?**

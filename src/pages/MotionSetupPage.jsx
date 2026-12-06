@@ -1,11 +1,19 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { BackButton, PageHeader, PrimaryButton, Toast, Modal, SecondaryButton } from '../components/UI';
-import { getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP, sendStartCommand, sendResetCommand, sendStopCommand } from '../utils/esp32';
+import {
+  fetchESP32,
+  getESP32IP,
+  normalizeESP32IP,
+  sendStartCommand,
+  sendResetCommand,
+  sendStopCommand,
+} from '../utils/esp32';
 
 function getEffectiveIP(esp32IP) {
-  const raw = esp32IP || getESP32IP();
-  return (raw && !isStaleIp(raw)) ? formatIp(raw) : DEFAULT_ESP32_IP;
+  const ip = normalizeESP32IP(esp32IP || getESP32IP());
+  if (!ip) throw new Error('ESP32 IP address is invalid. Update it from the home screen.');
+  return ip;
 }
 
 // ─── ESP32 communication – DIRECT BROWSER TO ESP32 ──────────────────
@@ -13,16 +21,18 @@ async function sendJogCommand(direction, speedVal, esp32IP) {
   const command = direction === 'right' ? 'right' : 'left';
   const cleanIp = getEffectiveIP(esp32IP);
   const speed = Number(speedVal);
-  const url = `http://${cleanIp}/${command}?speed=${speed}&value=${speed}&angle=${speed}`;
-
-  console.log(`Sending Servo Command: ${command.toUpperCase()} with speed ${speed} to ${url}`);
+  console.log(`Sending Servo Command: ${command.toUpperCase()} with speed ${speed}`);
 
   const controller = new AbortController();
   // Allow sufficient time for step execution at slow speeds (e.g. speed 10 with 1500ms delay)
   const timeoutId = setTimeout(() => controller.abort(), 10000);
 
   try {
-    const response = await fetch(url, { method: 'GET', signal: controller.signal, cache: 'no-store' });
+    const response = await fetchESP32(
+      `/${command}?speed=${speed}&value=${speed}&angle=${speed}`,
+      { method: 'GET', signal: controller.signal, cache: 'no-store' },
+      cleanIp,
+    );
     clearTimeout(timeoutId);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     console.log('Servo command executed successfully.');
@@ -209,7 +219,7 @@ export default function MotionSetupPage() {
       const effectiveIP = getEffectiveIP(esp32IP);
       if (effectiveIP) {
         try {
-          await fetch(`http://${effectiveIP}/set-start?angle=${pos}&position=${pos}`, { cache: 'no-store' });
+          await fetchESP32(`/set-start?angle=${pos}&position=${pos}`, { cache: 'no-store' }, effectiveIP);
         } catch (err) {
           console.warn('set-start failed:', err);
         }
@@ -228,7 +238,7 @@ export default function MotionSetupPage() {
       const effectiveIP = getEffectiveIP(esp32IP);
       if (effectiveIP) {
         try {
-          await fetch(`http://${effectiveIP}/set-end?angle=${pos}&position=${pos}`, { cache: 'no-store' });
+          await fetchESP32(`/set-end?angle=${pos}&position=${pos}`, { cache: 'no-store' }, effectiveIP);
         } catch (err) {
           console.warn('set-end failed:', err);
         }

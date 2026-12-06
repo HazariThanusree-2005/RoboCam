@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { BackButton, PageHeader, Card, Spinner, Toast } from '../components/UI';
-import { getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP } from '../utils/esp32';
+import { fetchESP32 } from '../utils/esp32';
 
 const AiOutlineIcon = (
   <svg
@@ -282,9 +282,7 @@ export default function AiControlPage() {
           if (command) {
             const label = command.toUpperCase();
             console.log(`Sending Servo Command: ${label}`);
-            const rawIp = esp32IP || getESP32IP();
-            const targetIp = (rawIp && !isStaleIp(rawIp)) ? formatIp(rawIp) : DEFAULT_ESP32_IP;
-            fetch(`http://${targetIp}/${command}`, { method: 'GET', cache: 'no-store' })
+            fetchESP32(`/${command}`, { method: 'GET', cache: 'no-store' }, esp32IP)
               .then(res => {
                 if (res.ok) {
                   console.log('Servo command executed successfully.');

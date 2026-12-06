@@ -1,5 +1,11 @@
 import { createContext, useContext, useState, useCallback, useEffect } from 'react';
-import { getESP32IP, formatIp, isStaleIp, DEFAULT_ESP32_IP } from '../utils/esp32';
+import {
+  DEFAULT_ESP32_IP,
+  ESP32_IP_STORAGE_KEY,
+  getESP32IP,
+  normalizeESP32IP,
+  setESP32IP as persistESP32IP,
+} from '../utils/esp32';
 
 const AppContext = createContext(null);
 
@@ -21,25 +27,17 @@ export function AppProvider({ children }) {
   const [espConnected, setEspConnected] = useState(false);
   const [currentPreset, setCurrentPreset] = useState(null);
 
-  // Sync if another tab or external event changes esp32_ip in localStorage
+  // Sync if another tab or external event changes the saved ESP32 address.
   useEffect(() => {
     const handleStorage = (e) => {
-      if (e.key === 'esp32_ip' && e.newValue) {
-        const clean = formatIp(e.newValue);
-        if (!isStaleIp(clean)) {
-          setESP32IP(clean);
-        } else {
-          setESP32IP(DEFAULT_ESP32_IP);
-        }
+      if (e.key === ESP32_IP_STORAGE_KEY) {
+        setESP32IP(normalizeESP32IP(e.newValue) || DEFAULT_ESP32_IP);
       }
     };
 
     const handleCustomUpdate = (e) => {
       if (e.detail) {
-        const clean = formatIp(e.detail);
-        if (!isStaleIp(clean)) {
-          setESP32IP(clean);
-        }
+        setESP32IP(normalizeESP32IP(e.detail) || DEFAULT_ESP32_IP);
       }
     };
 
@@ -63,23 +61,10 @@ export function AppProvider({ children }) {
   }, []);
 
   const updateESP32IP = useCallback((ip) => {
-    if (!ip) return;
-    const cleanIp = formatIp(ip);
-    if (isStaleIp(cleanIp)) {
-      setESP32IP(DEFAULT_ESP32_IP);
-      localStorage.setItem('esp32_ip', DEFAULT_ESP32_IP);
-      return;
-    }
+    const cleanIp = normalizeESP32IP(ip);
+    if (!cleanIp) throw new Error('Enter a valid IPv4 address.');
+    persistESP32IP(cleanIp);
     setESP32IP(cleanIp);
-    localStorage.setItem('esp32_ip', cleanIp);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('esp32_ip_updated', { detail: cleanIp }));
-    }
-    fetch('/api/set-esp32-ip', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ip: cleanIp }),
-    }).catch(() => {});
   }, []);
 
   return (
