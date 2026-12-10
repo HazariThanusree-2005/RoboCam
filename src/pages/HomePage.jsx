@@ -72,6 +72,7 @@ export default function HomePage() {
   const [connectionError, setConnectionError] = useState('');
   const [introStage, setIntroStage] = useState(isInitialLoad ? 'center' : 'settled');
 
+  const ipDraftEditedRef = useRef(false);
   const connectionWasVerifiedRef = useRef(espConnected);
   const isComponentMountedRef = useRef(true);
   const isPingInFlightRef = useRef(false);
@@ -92,11 +93,11 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    setIpDraft(esp32IP);
+    if (!ipDraftEditedRef.current) setIpDraft(esp32IP);
   }, [esp32IP]);
 
   // The first request is user-initiated so Chrome can request Local Network Access.
-  const checkHardwareLink = useCallback(async (userInitiated = true) => {
+  const checkHardwareLink = useCallback(async (userInitiated = true, requestedIp = esp32IP) => {
     if (!isComponentMountedRef.current) return false;
 
     if (pollTimerRef.current) {
@@ -117,7 +118,16 @@ export default function HomePage() {
       setConnectionError('');
     }
 
-    const targetIp = normalizeESP32IP(esp32IP);
+    const targetIp = normalizeESP32IP(requestedIp);
+    if (!targetIp) {
+      if (userInitiated) {
+        setConnectionError(`Enter a valid IPv4 address, for example ${DEFAULT_ESP32_IP}.`);
+        setConnected(false);
+        setEspConnected(false);
+      }
+      if (userInitiated && isComponentMountedRef.current) setConnecting(false);
+      return false;
+    }
 
     let isSuccessful = false;
     let wasAborted = false;
@@ -174,7 +184,7 @@ export default function HomePage() {
     if (connectionWasVerifiedRef.current && isComponentMountedRef.current && !document.hidden) {
       const nextDelay = isSuccessful ? 5000 : 10000;
       pollTimerRef.current = setTimeout(() => {
-        checkHardwareLinkRef.current?.(false);
+        checkHardwareLinkRef.current?.(false, targetIp);
       }, nextDelay);
     }
 
@@ -253,10 +263,53 @@ export default function HomePage() {
     try {
       updateESP32IP(cleanIp);
       setIpDraft(cleanIp);
+      ipDraftEditedRef.current = false;
       setToast({ message: `ESP32 IP saved: ${cleanIp}. Press Connect to verify it.`, type: 'success' });
     } catch (error) {
       setConnectionError(`Could not save the ESP32 IP: ${error.message}`);
     }
+  };
+
+  const handleConnect = () => {
+    const cleanIp = normalizeESP32IP(ipDraft);
+    if (!cleanIp) {
+      if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+      if (activeAbortControllerRef.current) {
+        activeAbortControllerRef.current.abort();
+        activeAbortControllerRef.current = null;
+        isPingInFlightRef.current = false;
+      }
+      connectionWasVerifiedRef.current = false;
+      setConnecting(false);
+      setConnected(false);
+      setEspConnected(false);
+      setConnectionError(`Enter a valid IPv4 address, for example ${DEFAULT_ESP32_IP}.`);
+      return;
+    }
+
+    if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    if (activeAbortControllerRef.current) {
+      activeAbortControllerRef.current.abort();
+      activeAbortControllerRef.current = null;
+      isPingInFlightRef.current = false;
+    }
+    connectionWasVerifiedRef.current = false;
+    setConnected(false);
+    setEspConnected(false);
+    setConnectionError('');
+
+    try {
+      updateESP32IP(cleanIp);
+      setIpDraft(cleanIp);
+      ipDraftEditedRef.current = false;
+    } catch (error) {
+      setConnecting(false);
+      setConnectionError(`Could not save the ESP32 IP: ${error.message}`);
+      return;
+    }
+
+    setConnecting(true);
+    setTimeout(() => checkHardwareLinkRef.current?.(true, cleanIp), 0);
   };
 
   // Card click with local connectivity verification guard
@@ -272,8 +325,6 @@ export default function HomePage() {
   };
 
   const isCentered = introStage === 'center';
-  const hasUnsavedIp = normalizeESP32IP(ipDraft) !== esp32IP;
-
   return (
     <div className="min-h-screen bg-transparent flex flex-col relative">
       <div className={`fixed inset-0 bg-black pointer-events-none transition-opacity duration-[1200ms] z-[98] ${isCentered ? 'opacity-100' : 'opacity-0'}`} />
@@ -303,7 +354,10 @@ export default function HomePage() {
                   inputMode="decimal"
                   autoComplete="off"
                   value={ipDraft}
-                  onChange={event => setIpDraft(event.target.value)}
+                  onChange={event => {
+                    ipDraftEditedRef.current = true;
+                    setIpDraft(event.target.value);
+                  }}
                   aria-describedby={connectionError ? 'esp32-connection-error' : undefined}
                   className="w-32 rounded-lg border border-white/15 bg-white/5 px-2 py-1.5 font-mono text-xs text-white outline-none focus:border-blue-400/60"
                 />
@@ -316,9 +370,9 @@ export default function HomePage() {
               </form>
               {/* Hardware Link Status Button */}
               <button
-                onClick={() => checkHardwareLink(true)}
-                disabled={connecting || hasUnsavedIp}
-                title={hasUnsavedIp ? 'Save the new ESP32 IP before connecting' : connected ? 'RoboCam hardware link verified' : 'Click to connect and check Local Network Access'}
+                onClick={handleConnect}
+                disabled={connecting}
+                title={connected ? 'RoboCam hardware link verified' : 'Click to connect and check Local Network Access'}
                 className={`inline-flex items-center gap-2.5 px-4 py-2 rounded-full border backdrop-blur-md active:scale-[0.98] transition-all duration-300 ${connected
                   ? 'bg-green-500/10 border-green-500/40 shadow-[inset_0_0_12px_rgba(34,197,94,0.2),0_0_20px_rgba(34,197,94,0.25)] hover:bg-green-500/20'
                   : 'bg-white/5 border-white/20 hover:bg-white/10'
@@ -347,8 +401,8 @@ export default function HomePage() {
               <div className="mt-2 flex justify-end">
                 <button
                   type="button"
-                  onClick={() => checkHardwareLink(true)}
-                  disabled={connecting || hasUnsavedIp}
+                  onClick={handleConnect}
+                  disabled={connecting}
                   className="rounded-full border border-blue-400/30 bg-blue-500/10 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-500/20 disabled:opacity-50"
                 >
                   {connecting ? 'Checking…' : connected ? 'Check connection' : 'Connect'}

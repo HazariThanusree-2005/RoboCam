@@ -398,7 +398,7 @@ app.post('/api/ai/start', (req, res) => {
   aiLogs = [];
   aiError = null;
 
-  const esp32Ip = currentEsp32Ip || req.body.ip || '';
+  const esp32Ip = req.body.ip || currentEsp32Ip || '';
   const cameraSource = req.body.source || 'client';  // default to 'client' (browser camera stream)
   const cameraType = req.body.camera || 'front';
   const effectiveCamera = cameraSource === 'client' ? 'client' : cameraType;

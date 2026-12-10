@@ -32,7 +32,7 @@ ipconfig
 ```
 Look for `IPv4 Address` under your WiFi adapter.
 
-In RoboCam, enter the ESP32's reserved address in the IP field and select **Save IP**, then select **Connect**. The address is saved in that browser's local storage and is used by the direct ESP32 requests after refresh/reopen.
+In RoboCam, enter the ESP32's reserved address in the IP field and select **Connect**. Connect validates and saves the current field value in that browser's local storage before requesting `/ping`; **Save IP** is also available to save without connecting. The saved address is used by direct ESP32 requests after refresh/reopen.
 
 ---
 
@@ -74,7 +74,7 @@ In RoboCam, enter the ESP32's reserved address in the IP field and select **Save
 
 The app sends HTTP requests to your ESP32 over local WiFi.
 
-Enter the ESP32's static station IP in the Home screen and select **Save IP**. Select **Connect** to request `http://<entered-IP>/ping`; the UI reports **CONNECTED** only when the endpoint confirms `{ "status": "connected", "ok": true }`. The saved address is used by subsequent ESP32 commands and is retained in that browser.
+Enter the ESP32's static station IP in the Home screen and select **Connect**. RoboCam validates and saves that field value, then requests `http://<entered-IP>/ping`; the UI reports **CONNECTED** only when the endpoint confirms `{ "status": "connected", "ok": true }`. The saved address is used by subsequent ESP32 commands and is retained in that browser.
 
 ### Expected Endpoints
 
@@ -163,9 +163,9 @@ npm run preview
 
 **Test on a laptop and phone**
 1. Connect the laptop and ESP32 to the same Wi-Fi network. Start the frontend with `npm run dev`.
-2. Open `http://localhost:5173`, enter the ESP32's static IP in the Home screen, select **Save IP**, then **Connect**. Confirm the `/ping` response is `{"status":"connected","ok":true,"ip":"..."}` and the UI shows **CONNECTED**.
+2. Open `http://localhost:5173`, enter the ESP32's static IP in the Home screen, and select **Connect**. Confirm the `/ping` response is `{"status":"connected","ok":true,"ip":"..."}` and the UI shows **CONNECTED**.
 3. Refresh the website and confirm the entered IP remains. Try an unreachable IP and confirm the UI shows **DISCONNECTED** with an error.
-4. Repeat from a phone or tablet on the same Wi-Fi. Open `http://<YOUR-PC-WIFI-IP>:5173`, save the ESP32 IP in that browser, then select **Connect**.
+4. Repeat from a phone or tablet on the same Wi-Fi. Open `http://<YOUR-PC-WIFI-IP>:5173`, enter the ESP32 IP, and select **Connect**.
 5. Browser CORS, local-network-access, and HTTPS mixed-content restrictions still apply. Frontend code cannot bypass them.
 
 **npm install fails?**
