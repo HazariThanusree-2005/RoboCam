@@ -2,8 +2,8 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { Toast, BackButton } from '../components/UI';
 import {
+  DEFAULT_ESP32_IP,
   ESP32ConnectionError,
-  getESP32IP,
   normalizeESP32IP,
   pingESP32,
 } from '../utils/esp32';
@@ -63,16 +63,16 @@ const HOME_CARDS = [
 ];
 
 export default function HomePage() {
-  const { page, setPage, updateESP32IP, esp32IP, setEspConnected, setCurrentPreset } = useApp();
+  const { page, setPage, updateESP32IP, esp32IP, espConnected, setEspConnected, setCurrentPreset } = useApp();
 
-  const [connected, setConnected] = useState(false);
+  const [connected, setConnected] = useState(espConnected);
   const [connecting, setConnecting] = useState(false);
   const [toast, setToast] = useState(null);
   const [ipDraft, setIpDraft] = useState(esp32IP);
   const [connectionError, setConnectionError] = useState('');
   const [introStage, setIntroStage] = useState(isInitialLoad ? 'center' : 'settled');
 
-  const connectionWasVerifiedRef = useRef(false);
+  const connectionWasVerifiedRef = useRef(espConnected);
   const isComponentMountedRef = useRef(true);
   const isPingInFlightRef = useRef(false);
   const activeAbortControllerRef = useRef(null);
@@ -117,7 +117,7 @@ export default function HomePage() {
       setConnectionError('');
     }
 
-    const targetIp = normalizeESP32IP(esp32IP || getESP32IP());
+    const targetIp = normalizeESP32IP(esp32IP);
 
     let isSuccessful = false;
     let wasAborted = false;
@@ -129,14 +129,8 @@ export default function HomePage() {
       isSuccessful = true;
       connectionWasVerifiedRef.current = true;
       setConnectionError('');
-      const assignedIp = normalizeESP32IP(data.ip);
-      if (assignedIp && assignedIp !== esp32IP) {
-        try {
-          updateESP32IP(assignedIp);
-        } catch (error) {
-          setConnectionError(`Connected, but could not save the ESP32 IP: ${error.message}`);
-        }
-      }
+      const reportedIp = normalizeESP32IP(data.ip);
+      if (reportedIp && reportedIp !== esp32IP) updateESP32IP(reportedIp);
       setConnected(true);
       setEspConnected(true);
       if (userInitiated) {
@@ -154,7 +148,7 @@ export default function HomePage() {
         } else if (error instanceof ESP32ConnectionError && error.code === 'invalid-response') {
           message = `The device at ${targetIp} responded, but did not confirm an ESP32 connection.`;
         }
-        message += ' If Chrome Local Network Access was denied, allow it for this site in Chrome Site settings, then press Connect again.';
+        message += ' Check router client isolation. Allow local-network access if prompted, or enable it in this site\'s browser permissions if previously denied. The ESP32 must allow this page through CORS. Browsers may block HTTP ESP32 requests from an HTTPS page as mixed content; frontend code cannot bypass that restriction.';
         setConnectionError(message);
       }
     } finally {
@@ -223,6 +217,12 @@ export default function HomePage() {
     window.addEventListener('offline', handleOffline);
     document.addEventListener('visibilitychange', handleVisibility);
 
+    if (connectionWasVerifiedRef.current) {
+      pollTimerRef.current = setTimeout(() => {
+        checkHardwareLinkRef.current?.(false);
+      }, 5000);
+    }
+
     return () => {
       isComponentMountedRef.current = false;
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
@@ -241,7 +241,7 @@ export default function HomePage() {
     event.preventDefault();
     const cleanIp = normalizeESP32IP(ipDraft);
     if (!cleanIp) {
-      setConnectionError('Enter a valid IPv4 address, for example 10.223.162.121.');
+      setConnectionError(`Enter a valid IPv4 address, for example ${DEFAULT_ESP32_IP}.`);
       return;
     }
 

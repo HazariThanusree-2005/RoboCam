@@ -1,7 +1,5 @@
-export const DEFAULT_ESP32_IP = '10.223.162.121';
+export const DEFAULT_ESP32_IP = '10.223.162.120';
 export const ESP32_IP_STORAGE_KEY = 'esp32_ip';
-const ESP32_IP_STORAGE_VERSION_KEY = 'esp32_ip_storage_version';
-const ESP32_IP_STORAGE_VERSION = '2';
 
 /**
  * Clean and format IP address
@@ -26,22 +24,10 @@ export function isValidESP32IP(ip) {
   return Boolean(normalizeESP32IP(ip));
 }
 
-function initializeIPStorage() {
-  try {
-    if (localStorage.getItem(ESP32_IP_STORAGE_VERSION_KEY) !== ESP32_IP_STORAGE_VERSION) {
-      localStorage.removeItem(ESP32_IP_STORAGE_KEY);
-      localStorage.setItem(ESP32_IP_STORAGE_VERSION_KEY, ESP32_IP_STORAGE_VERSION);
-    }
-  } catch (error) {
-    console.warn('[RoboCam] Could not initialize saved ESP32 IP settings:', error);
-  }
-}
-
 /**
  * Get saved ESP32 IP from localStorage or fall back to default.
  */
 export function getESP32IP() {
-  initializeIPStorage();
   try {
     const saved = normalizeESP32IP(localStorage.getItem(ESP32_IP_STORAGE_KEY));
     return saved || DEFAULT_ESP32_IP;
@@ -57,7 +43,6 @@ export function getESP32IP() {
 export function setESP32IP(ip) {
   const cleanIp = normalizeESP32IP(ip);
   if (!cleanIp) throw new Error('Enter a valid IPv4 address.');
-  initializeIPStorage();
   localStorage.setItem(ESP32_IP_STORAGE_KEY, cleanIp);
 
   if (typeof window !== 'undefined') {
