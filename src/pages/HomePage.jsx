@@ -122,15 +122,13 @@ export default function HomePage() {
     let isSuccessful = false;
     let wasAborted = false;
     try {
-      const data = await pingESP32(targetIp, { signal: abortController.signal, silent: !userInitiated });
+      await pingESP32(targetIp, { signal: abortController.signal, silent: !userInitiated });
 
       if (!isComponentMountedRef.current) return false;
 
       isSuccessful = true;
       connectionWasVerifiedRef.current = true;
       setConnectionError('');
-      const reportedIp = normalizeESP32IP(data.ip);
-      if (reportedIp && reportedIp !== esp32IP) updateESP32IP(reportedIp);
       setConnected(true);
       setEspConnected(true);
       if (userInitiated) {
@@ -181,7 +179,7 @@ export default function HomePage() {
     }
 
     return isSuccessful;
-  }, [esp32IP, updateESP32IP, setEspConnected]);
+  }, [esp32IP, setEspConnected]);
 
   const checkHardwareLinkRef = useRef(checkHardwareLink);
   checkHardwareLinkRef.current = checkHardwareLink;
